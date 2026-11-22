@@ -27,6 +27,9 @@ namespace ps2x::iop::detail
         [[nodiscard]] int32_t findModuleByAddress(uint32_t address) const noexcept;
         void runEeCycles(uint64_t eeCycles) noexcept;
         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
+        [[nodiscard]] bool handleSifCommand(uint32_t commandId,
+                                            const void *packet,
+                                            size_t packetSize);
         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
         void onSifTransfer(const SifTransfer &transfer);
 
@@ -42,6 +45,7 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t loadedModuleCount() const noexcept;
         [[nodiscard]] uint32_t threadCount() const noexcept;
         [[nodiscard]] uint32_t rpcServerCount() const noexcept;
+        [[nodiscard]] std::vector<DebugThread> debugThreads() const;
 
     private:
         class Impl;

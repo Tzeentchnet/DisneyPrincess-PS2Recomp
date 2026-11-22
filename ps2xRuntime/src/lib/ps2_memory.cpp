@@ -4,6 +4,7 @@
 #include "ps2_log.h"
 #include <atomic>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <algorithm>
@@ -1434,16 +1435,21 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                     const bool isVifChannel =
                         channelBase == 0x10009000u || channelBase == 0x10008000u;
-                    const bool transferTagData = isVifChannel && (chcr & 0x40u) != 0u;
 
                     int tagsProcessed = 0;
+                    bool chainTagCapHit = false;
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
                     bool stalled = false;
                     if (m_stalledDrainChannel == channelBase)
                         m_stalledDrainChannel = 0u;
 
-                    while (tagsProcessed < kMaxChainTags)
+                    while (true)
                     {
+                        if (tagsProcessed >= kMaxChainTags)
+                        {
+                            chainTagCapHit = true;
+                            break;
+                        }
                         const uint32_t currentTagAddr = tagAddr;
                         const bool tagInSPR = isScratchpad(tagAddr);
                         uint32_t physTag = 0;
@@ -1558,7 +1564,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                         }
 
-                        if (transferTagData)
+                        if (isVifChannel)
                             appendVifTagData(currentTagAddr);
 
                         if (hasPayload)
@@ -1567,6 +1573,20 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             endChain = true;
                         if (endChain)
                             break;
+                    }
+
+                    if (chainTagCapHit)
+                    {
+                        static bool s_vifChainTagCapWarned = false;
+                        if (!s_vifChainTagCapWarned)
+                        {
+                            s_vifChainTagCapWarned = true;
+                            std::cerr
+                                << "PS2Memory: DMA chain walker hit the "
+                                << kMaxChainTags
+                                << "-tag cap; truncating a possible loop."
+                                << std::endl;
+                        }
                     }
 
                     if (stalled)

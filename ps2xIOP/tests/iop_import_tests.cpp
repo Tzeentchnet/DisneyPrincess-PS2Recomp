@@ -53,7 +53,9 @@ namespace
         int32_t memoryCard(const MemoryCardRequest &) override { return 0; }
         bool hasGuestFunction(uint32_t) const override { return false; }
         bool invokeGuestFunction(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *) override { return false; }
-        void log(LogLevel, std::string_view) override {}
+        void log(LogLevel, std::string_view message) override { logs.emplace_back(message); }
+
+        std::vector<std::string> logs;
     };
 
     class CdRootHost final : public NullHost
@@ -199,7 +201,11 @@ namespace
                 return false;
         }
         std::tm local{};
+#ifdef _WIN32
+        localtime_s(&local, &before);
+#else
         localtime_r(&before, &local);
+#endif
         return expect(clock[0] == 0u, "the clock status byte should report success") &&
                expect(fromBcd(clock[1]) < 60 && fromBcd(clock[2]) < 60 && fromBcd(clock[3]) < 24,
                       "time of day should be in range") &&
@@ -952,6 +958,64 @@ namespace
                expect(look('=') == 0x10u && look('\x01') == 0x20u, "punctuation and control characters must be classified") &&
                expect(look('\xC0') == 0u, "characters above ASCII have no class");
     }
+
+    bool testStdioPrintfFormatting()
+    {
+        NullHost host;
+        IopMemory memory;
+        IopStdio stdio(host, memory);
+
+        constexpr uint32_t formatAddress = 0x2000u;
+        constexpr uint32_t stringAddress = 0x2100u;
+        constexpr uint32_t stackAddress = 0x2200u;
+        constexpr char format[] = "error %d -> %u, %08x, %s, %u";
+        constexpr char text[] = "ready";
+        (void)memory.writeRam(formatAddress, format, sizeof(format));
+        (void)memory.writeRam(stringAddress, text, sizeof(text));
+        memory.write32(stackAddress + 16u, stringAddress);
+        memory.write32(stackAddress + 20u, 55u);
+
+        IopCpuState cpu{};
+        cpu.gpr[4] = formatAddress;
+        cpu.gpr[5] = static_cast<uint32_t>(-7);
+        cpu.gpr[6] = 12u;
+        cpu.gpr[7] = 0xABCDu;
+        cpu.gpr[29] = stackAddress;
+
+        constexpr std::string_view expected =
+            "[IOP printf] error -7 -> 12, 0000abcd, ready, 55";
+        return expect(stdio.dispatchImport(4u, cpu), "stdio:4 was not handled") &&
+               expect(host.logs.size() == 1u, "printf did not emit exactly one log") &&
+               expect(host.logs.front() == expected, "printf did not format guest varargs") &&
+               expect(cpu.gpr[2] == expected.size() - std::string_view("[IOP printf] ").size(),
+                      "printf returned the wrong formatted length");
+    }
+
+    bool testDetachedSemaphoreWaitFailsExplicitly()
+    {
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+
+        constexpr uint32_t descriptor = 0x2300u;
+        memory.write32(descriptor + 8u, 0u);
+        memory.write32(descriptor + 12u, 1u);
+
+        IopCpuState cpu{};
+        cpu.gpr[4] = descriptor;
+        if (!expect(kernel.dispatchSemaphoreImport(4u, cpu),
+                    "CreateSema was not handled"))
+            return false;
+        const uint32_t semaphoreId = cpu.gpr[2];
+
+        cpu = {};
+        cpu.gpr[2] = 0x60000u;
+        cpu.gpr[4] = semaphoreId;
+        return expect(kernel.dispatchSemaphoreImport(8u, cpu),
+                      "WaitSema was not handled") &&
+               expect(cpu.gpr[2] == 0xFFFFFFFFu,
+                      "detached WaitSema preserved a stale return value");
+    }
 }
 
 int main()
@@ -962,7 +1026,8 @@ int main()
         !testSliceEndInsideCpuSuspendIntrResumesSameThread() || !testSpu2AutoDmaCompletesAtPlaybackRate() ||
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testRpcServerKeepsItsThreadPriority() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
-        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters())
+        !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters() ||
+        !testStdioPrintfFormatting() || !testDetachedSemaphoreWaitFailsExplicitly())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
     return 0;
