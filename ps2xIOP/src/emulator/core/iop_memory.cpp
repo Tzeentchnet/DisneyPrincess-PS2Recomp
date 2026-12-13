@@ -18,6 +18,15 @@ namespace ps2x::iop::detail
         {
             return (value + alignment - 1u) & ~(alignment - 1u);
         }
+
+        // Heap alignment must be a power of two of at least 16 bytes, the
+        // granularity every block size is rounded to.
+        uint32_t heapAlignment(uint32_t alignment)
+        {
+            if (alignment <= 16u || (alignment & (alignment - 1u)) != 0u)
+                return 16u;
+            return alignment;
+        }
     }
 
     IopMemory::IopMemory()
@@ -33,7 +42,6 @@ namespace ps2x::iop::detail
         std::fill(m_scratch.begin(), m_scratch.end(), uint8_t{0});
         m_hardware.clear();
         m_allocations.clear();
-        m_heapCursor = HeapBase;
         m_interruptStatus = 0;
         m_interruptMask = 0;
         m_interruptControl = 1;
@@ -310,43 +318,74 @@ namespace ps2x::iop::detail
 
     uint32_t IopMemory::allocate(uint32_t size, uint32_t alignment, std::optional<uint32_t> fixed)
     {
+        if (size > HeapLimit - HeapBase)
+            return 0u;
         size = alignUp(std::max(size, 1u), 16u);
-        alignment = std::max<uint32_t>(alignment, 4u);
+        alignment = heapAlignment(alignment);
         if (fixed)
         {
             const uint32_t address = *fixed;
-            if (address < HeapBase || address + size > HeapLimit)
+            if (address < HeapBase || address > HeapLimit || size > HeapLimit - address)
                 return 0u;
             for (const auto &block : m_allocations)
                 if (address < block.address + block.size && block.address < address + size)
                     return 0u;
-            m_allocations.push_back({address, size});
-            markOwned(address, size);
-            return address;
+            return insertAllocation(address, size);
         }
 
-        uint32_t candidate = alignUp(m_heapCursor, alignment);
-        for (;;)
+        // First fit: walk the sorted blocks and take the lowest gap that holds
+        // the request, so freed blocks are reused instead of leaking.
+        uint32_t cursor = HeapBase;
+        for (const auto &block : m_allocations)
         {
-            bool overlap = false;
-            for (const auto &block : m_allocations)
-            {
-                if (candidate < block.address + block.size && block.address < candidate + size)
-                {
-                    candidate = alignUp(block.address + block.size, alignment);
-                    overlap = true;
-                    break;
-                }
-            }
-            if (!overlap)
-                break;
+            const uint32_t candidate = alignUp(cursor, alignment);
+            if (candidate <= block.address && size <= block.address - candidate)
+                return insertAllocation(candidate, size);
+            cursor = std::max(cursor, block.address + block.size);
         }
+        const uint32_t candidate = alignUp(cursor, alignment);
         if (candidate > HeapLimit || size > HeapLimit - candidate)
             return 0u;
-        m_allocations.push_back({candidate, size});
-        markOwned(candidate, size);
-        m_heapCursor = std::max(m_heapCursor, candidate + size);
-        return candidate;
+        return insertAllocation(candidate, size);
+    }
+
+    uint32_t IopMemory::allocateLast(uint32_t size, uint32_t alignment)
+    {
+        if (size > HeapLimit - HeapBase)
+            return 0u;
+        size = alignUp(std::max(size, 1u), 16u);
+        alignment = heapAlignment(alignment);
+
+        // Highest fit: walk the sorted blocks from the top of the heap down.
+        uint32_t top = HeapLimit;
+        for (auto block = m_allocations.rbegin(); block != m_allocations.rend(); ++block)
+        {
+            const uint32_t blockEnd = block->address + block->size;
+            if (blockEnd <= top && size <= top - blockEnd)
+            {
+                const uint32_t candidate = (top - size) & ~(alignment - 1u);
+                if (candidate >= blockEnd)
+                    return insertAllocation(candidate, size);
+            }
+            top = std::min(top, block->address);
+        }
+        if (top < HeapBase || size > top - HeapBase)
+            return 0u;
+        const uint32_t candidate = (top - size) & ~(alignment - 1u);
+        if (candidate < HeapBase)
+            return 0u;
+        return insertAllocation(candidate, size);
+    }
+
+    uint32_t IopMemory::insertAllocation(uint32_t address, uint32_t size)
+    {
+        const auto position = std::lower_bound(
+            m_allocations.begin(), m_allocations.end(), address,
+            [](const Allocation &block, uint32_t value)
+            { return block.address < value; });
+        m_allocations.insert(position, Allocation{address, size});
+        markOwned(address, size);
+        return address;
     }
 
     bool IopMemory::freeAllocation(uint32_t address)
@@ -365,7 +404,32 @@ namespace ps2x::iop::detail
 
     uint32_t IopMemory::maxFreeMemory() const
     {
-        return m_heapCursor < HeapLimit ? HeapLimit - m_heapCursor : 0u;
+        uint32_t largest = 0u;
+        uint32_t cursor = HeapBase;
+        for (const auto &block : m_allocations)
+        {
+            if (block.address > cursor)
+                largest = std::max(largest, block.address - cursor);
+            cursor = std::max(cursor, block.address + block.size);
+        }
+        if (HeapLimit > cursor)
+            largest = std::max(largest, HeapLimit - cursor);
+        return largest;
+    }
+
+    uint32_t IopMemory::totalFreeMemory() const
+    {
+        uint32_t total = 0u;
+        uint32_t cursor = HeapBase;
+        for (const auto &block : m_allocations)
+        {
+            if (block.address > cursor)
+                total += block.address - cursor;
+            cursor = std::max(cursor, block.address + block.size);
+        }
+        if (HeapLimit > cursor)
+            total += HeapLimit - cursor;
+        return total;
     }
 
     std::optional<IopMemory::Allocation> IopMemory::allocationContaining(uint32_t address) const

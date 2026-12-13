@@ -58,9 +58,17 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool isHardwareAddress(uint32_t address) const;
         [[nodiscard]] std::string readString(uint32_t address, size_t limit = 1024u) const;
 
+        // First fit from the bottom of the heap (sysmem ALLOC_FIRST), or at a
+        // fixed address (ALLOC_ADDRESS). Freed blocks are reused.
         [[nodiscard]] uint32_t allocate(uint32_t size, uint32_t alignment = 16u, std::optional<uint32_t> fixed = std::nullopt);
+        // Highest fit from the top of the heap (sysmem ALLOC_LAST).
+        [[nodiscard]] uint32_t allocateLast(uint32_t size, uint32_t alignment = 16u);
         [[nodiscard]] bool freeAllocation(uint32_t address);
+        // Largest contiguous free block.
         [[nodiscard]] uint32_t maxFreeMemory() const;
+        // Sum of all free blocks.
+        [[nodiscard]] uint32_t totalFreeMemory() const;
+        [[nodiscard]] size_t allocationCount() const noexcept { return m_allocations.size(); }
         [[nodiscard]] std::optional<Allocation> allocationContaining(uint32_t address) const;
 
         [[nodiscard]] uint32_t interruptStatus() const noexcept { return m_interruptStatus; }
@@ -88,13 +96,13 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t readHardware32(uint32_t address) const;
         void writeHardware32(uint32_t address, uint32_t value);
         void markOwned(uint32_t address, size_t size);
+        uint32_t insertAllocation(uint32_t address, uint32_t size);
 
         std::vector<uint8_t> m_ram;
         std::vector<uint8_t> m_owned;
         std::vector<uint8_t> m_scratch;
         std::unordered_map<uint32_t, uint32_t> m_hardware;
-        std::vector<Allocation> m_allocations;
-        uint32_t m_heapCursor = HeapBase;
+        std::vector<Allocation> m_allocations; // sorted by address, non-overlapping
         uint32_t m_interruptStatus = 0;
         uint32_t m_interruptMask = 0;
         uint32_t m_interruptControl = 1;

@@ -4,6 +4,7 @@
 #include "../core/iop_memory.h"
 #include "ps2x/iop/iop_host.h"
 
+#include <sstream>
 #include <string>
 
 namespace ps2x::iop::detail
@@ -27,9 +28,25 @@ namespace ps2x::iop::detail
         {
         case 4: // AllocSysMemory
         {
-            const uint32_t address = a0 == 2u
-                                         ? m_memory.allocate(a1, 16u, a2)
-                                         : m_memory.allocate(a1, 16u);
+            // a0: 0 = ALLOC_FIRST, 1 = ALLOC_LAST, 2 = ALLOC_ADDRESS (a2).
+            uint32_t address = 0u;
+            if (a0 == 2u)
+                address = m_memory.allocate(a1, 16u, a2);
+            else if (a0 == 1u)
+                address = m_memory.allocateLast(a1, 16u);
+            else
+                address = m_memory.allocate(a1, 16u);
+            if (address == 0u)
+            {
+                std::ostringstream message;
+                message << "[IOP sysmem] AllocSysMemory failed mode=" << a0
+                        << " size=0x" << std::hex << a1
+                        << " address=0x" << a2
+                        << " largestFree=0x" << m_memory.maxFreeMemory()
+                        << " totalFree=0x" << m_memory.totalFreeMemory()
+                        << std::dec << " blocks=" << m_memory.allocationCount();
+                m_host.log(LogLevel::Warning, message.str());
+            }
             setV0(address);
             return true;
         }
@@ -40,8 +57,10 @@ namespace ps2x::iop::detail
             setV0(IopMemory::RamSize);
             return true;
         case 7: // QueryMaxFreeMemSize
-        case 8: // QueryTotalFreeMemSize
             setV0(m_memory.maxFreeMemory());
+            return true;
+        case 8: // QueryTotalFreeMemSize
+            setV0(m_memory.totalFreeMemory());
             return true;
         case 9: // QueryBlockTopAddress
             if (const auto block = m_memory.allocationContaining(a0))

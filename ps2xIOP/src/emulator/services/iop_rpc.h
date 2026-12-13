@@ -2,6 +2,7 @@
 
 #include "ps2x/iop/iop_types.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -109,6 +110,20 @@ namespace ps2x::iop::detail
             uint32_t gp = 0;
         };
 
+        enum class SifCommandFailure : size_t
+        {
+            InvalidPacket,
+            NoHandler,
+            PacketAllocFailed,
+            PacketWriteFailed,
+            PacketFreeFailed,
+            Count,
+        };
+
+        void reportSifCommandFailure(SifCommandFailure reason,
+                                     uint32_t commandId,
+                                     size_t packetSize);
+
         IopHost &m_host;
         IopMemory &m_memory;
         IopKernel &m_kernel;
@@ -121,5 +136,6 @@ namespace ps2x::iop::detail
         uint32_t m_sregs[32]{};
         uint32_t m_nextDmaId = 1u;
         bool m_sifInitialized = false;
+        std::array<uint64_t, static_cast<size_t>(SifCommandFailure::Count)> m_sifCommandFailures{};
     };
 }
