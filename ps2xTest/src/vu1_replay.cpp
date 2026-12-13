@@ -147,6 +147,10 @@ namespace
             self->m_gif.insert(self->m_gif.end(), packet, packet + bytes);
         }
 
+    public:
+        const VU1Interpreter &interpreter() const { return m_vu; }
+
+    private:
         PS2Memory m_memory;
         GS m_gs;
         VU1Interpreter m_vu{VU1Interpreter::Unit::VU1};
@@ -274,6 +278,11 @@ int main(int argc, char **argv)
     std::printf("captures=%zu images=%zu vu_cycles=%" PRIu64 " checksum=0x%016" PRIx64 "\n",
                 capture.runs.size(), capture.images.size(), totalCycles, checksum);
     std::printf("game_outcomes=%zu game_mismatches=%zu\n", withOutcome, gameMismatches);
+    {
+        const VU1Interpreter::AotStats &aot = replayer->interpreter().aotStats();
+        std::printf("aot_programs=%zu aot_runs=%" PRIu64 " aot_exits=%" PRIu64 " aot_unmatched=%" PRIu64 "\n",
+                    VU1Interpreter::aotProgramCount(), aot.runs, aot.exits, aot.unmatched);
+    }
 
     int status = gameMismatches != 0u ? 1 : 0;
     if (!savePath.empty())

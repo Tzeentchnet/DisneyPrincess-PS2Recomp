@@ -124,6 +124,13 @@ if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
     ps2x_stage_ffmpeg_runtime_dlls(ps2x_vu1_replay)
 endif()
 
+# Translates captured VU1 microprograms to C++ for PS2X_VU1_AOT_SOURCE.
+add_executable(ps2x_vu1_aotgen src/vu1_aotgen.cpp)
+target_link_libraries(ps2x_vu1_aotgen PRIVATE ps2_runtime)
+if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
+    ps2x_stage_ffmpeg_runtime_dlls(ps2x_vu1_aotgen)
+endif()
+
 include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")

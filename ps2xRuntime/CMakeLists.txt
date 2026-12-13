@@ -407,8 +407,32 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/vu/ps2_vu1_capture.cpp
+    src/lib/vu/ps2_vu1_aot.cpp
     src/lib/games_database.cpp
 )
+
+# VU1 microprograms translated ahead of time by ps2x_vu1_aotgen, which writes
+# vu1_aot.h and the program sources into this directory. The interpreter runs
+# them where micro memory holds their code.
+set(PS2X_VU1_AOT_DIR "" CACHE PATH "Generated VU1 microprograms (ps2x_vu1_aotgen --out-dir)")
+if(PS2X_VU1_AOT_DIR)
+    if(NOT EXISTS "${PS2X_VU1_AOT_DIR}/vu1_aot.h")
+        message(FATAL_ERROR "PS2X_VU1_AOT_DIR has no vu1_aot.h: ${PS2X_VU1_AOT_DIR}")
+    endif()
+    file(GLOB _ps2x_vu1_aot_sources CONFIGURE_DEPENDS "${PS2X_VU1_AOT_DIR}/*.cpp")
+    list(LENGTH _ps2x_vu1_aot_sources _ps2x_vu1_aot_count)
+    message(STATUS "Translated VU1 microprograms: ${PS2X_VU1_AOT_DIR} (${_ps2x_vu1_aot_count} sources)")
+    target_sources(ps2_runtime PRIVATE ${_ps2x_vu1_aot_sources})
+    # The interpreter's step is inlined into them at compile time already, and
+    # as LTO bytecode their large functions would be compiled in the link.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        set_source_files_properties(${_ps2x_vu1_aot_sources} PROPERTIES COMPILE_OPTIONS "-fno-lto")
+    endif()
+    set_source_files_properties(src/lib/vu/ps2_vu1_aot.cpp PROPERTIES
+        COMPILE_DEFINITIONS "PS2X_VU1_AOT_HEADER=\"${PS2X_VU1_AOT_DIR}/vu1_aot.h\""
+        OBJECT_DEPENDS "${PS2X_VU1_AOT_DIR}/vu1_aot.h")
+    target_include_directories(ps2_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu")
+endif()
 
 if(PS2X_GS_BACKEND STREQUAL "PARALLEL_GS")
     message(STATUS "Using ParallelGS backend for PS2 graphics")

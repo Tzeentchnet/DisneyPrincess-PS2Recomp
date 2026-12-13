@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 
 class GS;
 class PS2Memory;
@@ -82,6 +83,22 @@ public:
     // state().pc. A run stopped by its cycle budget is not restartable.
     bool canRestartAtPc() const;
 
+    // Microprograms translated ahead of time (PS2X_VU1_AOT_DIR at build
+    // time) replace the interpreter where micro memory holds their code;
+    // PS2X_VU1_AOT=0 turns them off. Counted per run.
+    struct AotStats
+    {
+        uint64_t runs = 0;       // runs that started in a translated program
+        uint64_t exits = 0;      // of those, ones that left it for the interpreter
+        uint64_t unmatched = 0;  // runs that found no translated program
+    };
+    const AotStats &aotStats() const { return m_aotStats; }
+    static size_t aotProgramCount();
+
+    // For the translator: the C++ initializer of the decoded pair, which
+    // generated code passes to the same step as the interpreter.
+    std::string aotPairInitializer(uint32_t lower, uint32_t upper) const;
+
     // Receives each finished XGKICK packet in place of PATH1 (replay and
     // differential tests). Null restores PATH1.
     using XgkickSink = void (*)(void *context, const uint8_t *packet, uint32_t bytes);
@@ -92,6 +109,19 @@ public:
     }
 
 private:
+    enum class PairStep : uint8_t
+    {
+        Continue,
+        Stop,  // out of cycles, or a reserved instruction
+        Ended, // E bit or D/T halt
+        Exit,  // (translated code) the PC left the program
+    };
+
+    // Defined by the generated source, or empty.
+    struct Aot;
+    struct AotArgs;
+    struct AotProgram;
+
     enum Pipeline : uint8_t
     {
         PipelineNone = 0,
@@ -299,12 +329,29 @@ private:
     bool m_pendingHaltD = false;
     bool m_pendingHaltT = false;
     bool m_lastRunEnded = true;
+    // Translated programs matched in the current VU1 code generation.
+    struct AotMatch
+    {
+        uint32_t pc = 0;
+        const AotProgram *program = nullptr;
+    };
+    uint64_t m_aotGeneration = 0;
+    bool m_aotGenerationValid = false;
+    std::array<AotMatch, 8> m_aotMatches{};
+    uint32_t m_aotMatchCount = 0;
+    uint32_t m_aotMatchNext = 0;
+    AotStats m_aotStats{};
     XgkickSink m_xgkickSink = nullptr;
     void *m_xgkickSinkContext = nullptr;
 
     void run(uint8_t *vuCode, uint32_t codeSize,
              uint8_t *vuData, uint32_t dataSize,
              GS &gs, PS2Memory *memory, uint32_t maxCycles);
+    template <bool Tracing>
+    PairStep stepPair(const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize,
+                      GS &gs, PS2Memory *memory, uint32_t codeSize, uint64_t budgetEnd);
+    void traceIssuedPair(const DecodedInstructionPair &decoded, uint8_t writtenVi);
+    const AotProgram *findAotProgram(const uint8_t *vuCode, const PS2Memory *memory, uint32_t pc);
 
     InstructionUsage decodeUpperUsage(uint32_t upper) const;
     InstructionUsage decodeLowerUsage(uint32_t lower) const;
