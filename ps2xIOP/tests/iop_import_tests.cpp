@@ -8,6 +8,7 @@
 #include "emulator/imports/iop_loadcore.h"
 #include "emulator/imports/iop_stdio.h"
 #include "emulator/imports/iop_sysclib.h"
+#include "emulator/imports/iop_sysmem.h"
 #include "emulator/imports/iop_timrman.h"
 #include "emulator/services/iop_module_loader.h"
 #include "emulator/imports/iop_vblank.h"
@@ -15,6 +16,7 @@
 #include "ps2x/iop/iop_host.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <chrono>
 #include <cstring>
@@ -1049,6 +1051,201 @@ namespace
                expect(cpu.gpr[2] == 0xFFFFFFFFu,
                       "detached WaitSema preserved a stale return value");
     }
+
+    bool hasLogContaining(const NullHost &host, std::string_view text)
+    {
+        return std::any_of(host.logs.begin(), host.logs.end(),
+                           [&](const std::string &line)
+                           { return line.find(text) != std::string::npos; });
+    }
+
+    bool testIopHeapReusesFreedBlocks()
+    {
+        constexpr uint32_t kHeapSize = IopMemory::HeapLimit - IopMemory::HeapBase;
+        IopMemory memory;
+
+        // Transient blocks must not leak address space: churn far more than
+        // the whole heap through allocate/free.
+        const uint32_t first = memory.allocate(0x1Cu, 16u);
+        if (!expect(first == IopMemory::HeapBase, "first heap block was not at HeapBase") ||
+            !expect(memory.freeAllocation(first), "first heap block could not be freed"))
+            return false;
+        for (uint32_t i = 0u; i < 4u * kHeapSize / 0x20u; ++i)
+        {
+            const uint32_t address = memory.allocate(0x1Cu, 16u);
+            if (!expect(address == first, "freed heap block was not reused") ||
+                !expect(memory.freeAllocation(address), "churned heap block could not be freed"))
+                return false;
+        }
+        if (!expect(memory.maxFreeMemory() == kHeapSize &&
+                        memory.totalFreeMemory() == kHeapSize,
+                    "empty heap did not report all memory free"))
+            return false;
+
+        // A hole left by a freed block is reused first fit.
+        const uint32_t a = memory.allocate(0x10000u);
+        const uint32_t b = memory.allocate(0x10000u);
+        const uint32_t c = memory.allocate(0x10000u);
+        if (!expect(a != 0u && b == a + 0x10000u && c == b + 0x10000u,
+                    "sequential heap blocks were not contiguous") ||
+            !expect(memory.freeAllocation(b), "middle heap block could not be freed"))
+            return false;
+        if (!expect(memory.totalFreeMemory() == kHeapSize - 0x20000u,
+                    "QueryTotalFreeMemSize did not count the hole") ||
+            !expect(memory.maxFreeMemory() == kHeapSize - 0x30000u,
+                    "QueryMaxFreeMemSize did not report the largest gap"))
+            return false;
+        const uint32_t small = memory.allocate(0x8000u);
+        if (!expect(small == b, "first fit did not reuse the freed hole"))
+            return false;
+
+        // ALLOC_LAST takes the top of the heap.
+        const uint32_t top = memory.allocateLast(0x1000u);
+        if (!expect(top == IopMemory::HeapLimit - 0x1000u,
+                    "allocateLast did not take the top of the heap"))
+            return false;
+
+        // Exhaust the heap, then free one block: it must be allocatable again.
+        std::vector<uint32_t> blocks;
+        for (;;)
+        {
+            const uint32_t address = memory.allocate(0x4000u);
+            if (address == 0u)
+                break;
+            blocks.push_back(address);
+        }
+        if (!expect(!blocks.empty(), "heap fill allocated nothing") ||
+            !expect(memory.maxFreeMemory() < 0x4000u, "heap fill stopped early"))
+            return false;
+        const uint32_t released = blocks[blocks.size() / 2u];
+        if (!expect(memory.freeAllocation(released), "filled heap block could not be freed") ||
+            !expect(memory.allocate(0x4000u) == released,
+                    "exhausted heap did not recover a freed block"))
+            return false;
+
+        // Fixed (ALLOC_ADDRESS) allocations reject overlaps and out-of-heap ranges.
+        return expect(memory.allocate(0x10u, 16u, a) == 0u,
+                      "fixed allocation overlapped a live block") &&
+               expect(memory.allocate(0x10u, 16u, IopMemory::HeapLimit - 0x8u) == 0u,
+                      "fixed allocation ran past HeapLimit") &&
+               expect(memory.allocate(0xFFFFFFF0u) == 0u,
+                      "oversized allocation did not fail");
+    }
+
+    bool testSysmemAllocationModes()
+    {
+        NullHost host;
+        IopMemory memory;
+        IopSysmem sysmem(host, memory);
+        const auto call = [&](uint16_t ordinal, uint32_t a0, uint32_t a1 = 0u, uint32_t a2 = 0u)
+        {
+            IopCpuState cpu{};
+            cpu.gpr[4] = a0;
+            cpu.gpr[5] = a1;
+            cpu.gpr[6] = a2;
+            return sysmem.dispatchImport(ordinal, cpu) ? cpu.gpr[2] : 0xDEADDEADu;
+        };
+
+        const uint32_t low = call(4u, 0u, 0x1000u);
+        const uint32_t high = call(4u, 1u, 0x1000u);
+        const uint32_t fixed = call(4u, 2u, 0x100u, 0x00150000u);
+        if (!expect(low == IopMemory::HeapBase, "ALLOC_FIRST did not use the bottom of the heap") ||
+            !expect(high == IopMemory::HeapLimit - 0x1000u, "ALLOC_LAST did not use the top of the heap") ||
+            !expect(fixed == 0x00150000u, "ALLOC_ADDRESS did not use the requested address"))
+            return false;
+
+        // Fragment the heap so the largest and total free sizes differ.
+        constexpr uint32_t kHeapSize = IopMemory::HeapLimit - IopMemory::HeapBase;
+        const uint32_t expectedTotal = kHeapSize - 0x2100u;
+        if (!expect(call(8u, 0u) == expectedTotal, "QueryTotalFreeMemSize mismatch") ||
+            !expect(call(7u, 0u) < expectedTotal, "QueryMaxFreeMemSize counted fragmented space"))
+            return false;
+        if (!expect(call(5u, low) == 0u && call(5u, high) == 0u && call(5u, fixed) == 0u,
+                    "FreeSysMemory failed") ||
+            !expect(call(7u, 0u) == kHeapSize && call(8u, 0u) == kHeapSize,
+                    "freed sysmem blocks were not returned to the heap"))
+            return false;
+
+        return expect(call(4u, 0u, kHeapSize + 0x10u) == 0u, "oversized AllocSysMemory succeeded") &&
+               expect(hasLogContaining(host, "AllocSysMemory failed"),
+                      "AllocSysMemory failure was not logged");
+    }
+
+    bool testSifCommandHeapChurnAndBuffers()
+    {
+        NullHost host;
+        IopMemory memory;
+        IopKernel kernel(memory);
+        kernel.reset();
+        IopRpcBridge rpc(host, memory, kernel);
+        RecordingExecutor executor;
+        const auto call = [&](uint16_t ordinal, uint32_t a0, uint32_t a1 = 0u, uint32_t a2 = 0u)
+        {
+            IopCpuState cpu{};
+            cpu.gpr[4] = a0;
+            cpu.gpr[5] = a1;
+            cpu.gpr[6] = a2;
+            return rpc.dispatchSifCmdImport(ordinal, cpu) ? cpu.gpr[2] : 0xDEADDEADu;
+        };
+
+        // sceSifSetCmdBuffer / sceSifSetSysCmdBuffer return the previous buffer.
+        if (!expect(call(8u, 0x00010300u, 4u) == 0u, "first SetCmdBuffer did not return 0") ||
+            !expect(call(8u, 0x00010400u, 4u) == 0x00010300u,
+                    "SetCmdBuffer did not return the previous buffer") ||
+            !expect(call(9u, 0x00010500u, 4u) == 0u, "first SetSysCmdBuffer did not return 0") ||
+            !expect(call(9u, 0x00010600u, 4u) == 0x00010500u,
+                    "SetSysCmdBuffer did not return the previous buffer"))
+            return false;
+
+        constexpr uint32_t handler = 0x00011000u;
+        if (!expect(call(10u, 0u, handler, 0x1234u) == 0u, "AddCmdHandler failed"))
+            return false;
+
+        // Far more packets than fit in the heap without reuse.
+        constexpr uint32_t kHeapSize = IopMemory::HeapLimit - IopMemory::HeapBase;
+        const std::array<uint32_t, 7> packet{0x0000001Cu, 0x00138700u, 0u, 1u, 2u, 3u, 4u};
+        uint32_t packetAddress = 0u;
+        const size_t blocksBefore = memory.allocationCount();
+        for (uint32_t i = 0u; i < 4u * kHeapSize / 0x20u; ++i)
+        {
+            if (!expect(rpc.handleSifCommand(0u, packet.data(), sizeof(packet), executor),
+                        "SIF command failed during heap churn"))
+                return false;
+            if (i == 0u)
+                packetAddress = executor.lastArgument;
+            if (!expect(executor.lastAddress == handler && executor.lastArgument == packetAddress,
+                        "SIF command packet block was not reused"))
+                return false;
+        }
+        if (!expect(memory.allocationCount() == blocksBefore, "SIF command packets leaked heap blocks"))
+            return false;
+
+        // With the heap exhausted, the failure is reported as an allocation failure.
+        std::vector<uint32_t> blocks;
+        while (const uint32_t address = memory.allocate(0x100u))
+            blocks.push_back(address);
+        while (const uint32_t address = memory.allocate(0x10u))
+            blocks.push_back(address);
+        if (!expect(!rpc.handleSifCommand(0u, packet.data(), sizeof(packet), executor),
+                    "SIF command succeeded on an exhausted heap") ||
+            !expect(hasLogContaining(host, "reason=packet-alloc-failed"),
+                    "exhausted-heap SIF failure was not reported as an allocation failure"))
+            return false;
+        for (const uint32_t address : blocks)
+            static_cast<void>(memory.freeAllocation(address));
+
+        // A removed handler is reported separately, and ExitCmd is logged.
+        if (!expect(call(11u, 0u) == 0u, "RemoveCmdHandler failed") ||
+            !expect(!rpc.handleSifCommand(0u, packet.data(), sizeof(packet), executor),
+                    "removed SIF command handler was dispatched") ||
+            !expect(hasLogContaining(host, "reason=no-handler"),
+                    "missing SIF handler was not reported"))
+            return false;
+        static_cast<void>(call(10u, 0u, handler, 0u));
+        static_cast<void>(call(5u, 0u));
+        return expect(hasLogContaining(host, "sceSifExitCmd cleared 1 command handler"),
+                      "ExitCmd clearing the handler table was not logged");
+    }
 }
 
 int main()
@@ -1060,7 +1257,8 @@ int main()
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testRpcServerKeepsItsThreadPriority() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters() ||
-        !testStdioPrintfFormatting() || !testDetachedSemaphoreWaitFailsExplicitly() || !testVblankHandler())
+        !testStdioPrintfFormatting() || !testDetachedSemaphoreWaitFailsExplicitly() || !testVblankHandler() ||
+        !testIopHeapReusesFreedBlocks() || !testSysmemAllocationModes() || !testSifCommandHeapChurnAndBuffers())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
     return 0;

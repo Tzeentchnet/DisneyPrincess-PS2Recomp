@@ -19,9 +19,47 @@ namespace ps2x::iop::detail
     {
         bool sifCommandTraceEnabled()
         {
-            const char *value = std::getenv("PS2X_TRACE_SIF_COMMANDS");
-            return value != nullptr && value[0] != '\0' && value[0] != '0';
+            static const bool enabled = []
+            {
+                const char *value = std::getenv("PS2X_TRACE_SIF_COMMANDS");
+                return value != nullptr && value[0] != '\0' && value[0] != '0';
+            }();
+            return enabled;
         }
+
+        const char *sifCommandFailureName(size_t reason)
+        {
+            static constexpr const char *kNames[] = {
+                "invalid-packet",
+                "no-handler",
+                "packet-alloc-failed",
+                "packet-write-failed",
+                "packet-free-failed",
+            };
+            return reason < std::size(kNames) ? kNames[reason] : "unknown";
+        }
+    }
+
+    void IopRpcBridge::reportSifCommandFailure(SifCommandFailure reason,
+                                               uint32_t commandId,
+                                               size_t packetSize)
+    {
+        const size_t index = static_cast<size_t>(reason);
+        const uint64_t count = ++m_sifCommandFailures[index];
+        // Log the 1st, 2nd, 4th, 8th... failure of each kind; all of them when tracing.
+        if (!sifCommandTraceEnabled() && (count & (count - 1u)) != 0u)
+            return;
+        std::ostringstream message;
+        message << "[IOP SIF] command from EE not delivered reason="
+                << sifCommandFailureName(index)
+                << " cid=0x" << std::hex << commandId
+                << " packetSize=0x" << packetSize
+                << " largestFree=0x" << m_memory.maxFreeMemory()
+                << " totalFree=0x" << m_memory.totalFreeMemory()
+                << std::dec << " blocks=" << m_memory.allocationCount()
+                << " handlers=" << m_commandHandlers.size()
+                << " occurrences=" << count;
+        m_host.log(LogLevel::Warning, message.str());
     }
 
     IopRpcBridge::IopRpcBridge(IopHost &host, IopMemory &memory, IopKernel &kernel) noexcept
@@ -31,6 +69,14 @@ namespace ps2x::iop::detail
 
     void IopRpcBridge::reset()
     {
+        if (!m_commandHandlers.empty())
+        {
+            std::ostringstream message;
+            message << "[IOP SIF] reset cleared " << m_commandHandlers.size()
+                    << " command handler(s)";
+            m_host.log(LogLevel::Info, message.str());
+        }
+        m_sifCommandFailures = {};
         m_servers.clear();
         m_commandHandlers.clear();
         m_userCommandBuffer = 0u;
@@ -174,6 +220,13 @@ namespace ps2x::iop::detail
             setV0(0u);
             return true;
         case 5: // ExitCmd
+            if (!m_commandHandlers.empty())
+            {
+                std::ostringstream message;
+                message << "[IOP SIF] sceSifExitCmd cleared " << m_commandHandlers.size()
+                        << " command handler(s)";
+                m_host.log(LogLevel::Info, message.str());
+            }
             m_commandHandlers.clear();
             m_userCommandBuffer = 0u;
             m_userCommandCount = 0u;
@@ -189,16 +242,22 @@ namespace ps2x::iop::detail
                 m_sregs[cpu.gpr[4]] = cpu.gpr[5];
             setV0(0u);
             return true;
-        case 8: // SetCmdBuffer
+        case 8: // SetCmdBuffer: returns the previous buffer
+        {
+            const uint32_t previous = m_userCommandBuffer;
             m_userCommandBuffer = cpu.gpr[4];
             m_userCommandCount = cpu.gpr[5];
-            setV0(0u);
+            setV0(previous);
             return true;
-        case 9: // SetSysCmdBuffer
+        }
+        case 9: // SetSysCmdBuffer: returns the previous buffer
+        {
+            const uint32_t previous = m_systemCommandBuffer;
             m_systemCommandBuffer = cpu.gpr[4];
             m_systemCommandCount = cpu.gpr[5];
-            setV0(0u);
+            setV0(previous);
             return true;
+        }
         case 10: // AddCmdHandler
         {
             const uint32_t commandId = cpu.gpr[4];
@@ -424,20 +483,30 @@ namespace ps2x::iop::detail
         constexpr size_t kHeaderSize = 16u;
         constexpr size_t kMaxPacketSize = 112u;
         if (!packet || packetSize < kHeaderSize || packetSize > kMaxPacketSize)
+        {
+            reportSifCommandFailure(SifCommandFailure::InvalidPacket, commandId, packetSize);
             return false;
+        }
 
         const auto handler = m_commandHandlers.find(commandId);
         if (handler == m_commandHandlers.end() || handler->second.function == 0u)
+        {
+            reportSifCommandFailure(SifCommandFailure::NoHandler, commandId, packetSize);
             return false;
+        }
         const CommandHandler registered = handler->second;
 
         const uint32_t packetAddress =
             m_memory.allocate(static_cast<uint32_t>(packetSize), 16u);
         if (packetAddress == 0u)
+        {
+            reportSifCommandFailure(SifCommandFailure::PacketAllocFailed, commandId, packetSize);
             return false;
+        }
         if (!m_memory.writeRam(packetAddress, packet, packetSize))
         {
             static_cast<void>(m_memory.freeAllocation(packetAddress));
+            reportSifCommandFailure(SifCommandFailure::PacketWriteFailed, commandId, packetSize);
             return false;
         }
 
@@ -458,12 +527,17 @@ namespace ps2x::iop::detail
                     << " handler=0x" << registered.function
                     << " argument=0x" << registered.argument
                     << " gp=0x" << registered.gp
+                    << " packet=0x" << packetAddress
                     << " packetSize=0x" << packetSize
                     << " result=0x" << result
                     << " packetFreed=" << (freed ? 1 : 0);
             m_host.log(LogLevel::Debug, message.str());
         }
-        return freed;
+        // The handler has already run, so the command was delivered; a failed
+        // free only means the handler released the packet block itself.
+        if (!freed)
+            reportSifCommandFailure(SifCommandFailure::PacketFreeFailed, commandId, packetSize);
+        return true;
     }
 
     RpcResult IopRpcBridge::handleRpc(const RpcRequest &request, IopGuestExecutor &executor)

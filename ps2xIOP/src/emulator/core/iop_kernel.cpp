@@ -66,6 +66,11 @@ namespace ps2x::iop::detail
             thread.stackBase = m_memory.allocate(thread.stackSize + kStackGuardBytes, 16u);
             if (thread.stackBase == 0u)
             {
+                std::cerr << "[ps2xIOP:warning] [IOP thread] CreateThread stack allocation failed size=0x"
+                          << std::hex << (thread.stackSize + kStackGuardBytes)
+                          << " largestFree=0x" << m_memory.maxFreeMemory()
+                          << " totalFree=0x" << m_memory.totalFreeMemory()
+                          << std::dec << " blocks=" << m_memory.allocationCount() << std::endl;
                 setV0(-400);
                 return true;
             }
