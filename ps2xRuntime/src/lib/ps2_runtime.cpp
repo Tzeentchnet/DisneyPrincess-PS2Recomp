@@ -13,6 +13,7 @@
 #include "runtime/ps2_rom_device.h"
 #include "runtime/ps2_vfs.h"
 #include "runtime/ps2_vu1.h"
+#include "runtime/ps2_vu1_capture.h"
 #include "ps2x/iop/iop_types.h"
 #ifdef PS2X_GS_PARALLEL
 #include "runtime/gs/gs_parallel_backend.h"
@@ -892,9 +893,19 @@ bool PS2Runtime::syncCoreSubsystems()
                                      const uint32_t fbrst = async ? m_vif1KickFbrst : cpuContext->vu0_fbrst;
                                      m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
+                                     auto *capture = ps2x::vu1capture::Writer::fromEnvironment();
+                                     const uint64_t cyclesBefore = m_vu1.state().cycles;
+                                     const bool sampled =
+                                         capture && capture->recordRun(ps2x::vu1capture::RunKind::Mscal,
+                                                                       m_memory.getVU1Code(), m_memory.getVU1CodeGeneration(),
+                                                                       m_memory.getVU1Data(), m_vu1.state(),
+                                                                       startPC & (PS2_VU1_CODE_SIZE - 1u), top, itop, 65536);
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    *m_gs, &m_memory, startPC, top, itop, 65536);
+                                     if (sampled)
+                                         capture->recordOutcome(m_vu1.state(), m_memory.getVU1Data(),
+                                                                m_vu1.state().cycles - cyclesBefore);
                                      if (async)
                                          return;
                                      cpuContext->vu0_vpu_stat =
@@ -914,9 +925,22 @@ bool PS2Runtime::syncCoreSubsystems()
                                      const uint32_t fbrst = async ? m_vif1KickFbrst : cpuContext->vu0_fbrst;
                                      m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
+                                     auto *capture = ps2x::vu1capture::Writer::fromEnvironment();
+                                     const uint64_t cyclesBefore = m_vu1.state().cycles;
+                                     bool sampled = false;
+                                     if (capture && m_vu1.canRestartAtPc())
+                                         sampled = capture->recordRun(ps2x::vu1capture::RunKind::Mscnt,
+                                                                      m_memory.getVU1Code(), m_memory.getVU1CodeGeneration(),
+                                                                      m_memory.getVU1Data(), m_vu1.state(),
+                                                                      m_vu1.state().pc, top, itop, 65536);
+                                     else if (capture)
+                                         capture->recordUnrestartableResume();
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   *m_gs, &m_memory, top, itop, 65536);
+                                     if (sampled)
+                                         capture->recordOutcome(m_vu1.state(), m_memory.getVU1Data(),
+                                                                m_vu1.state().cycles - cyclesBefore);
                                      if (async)
                                          return;
                                      cpuContext->vu0_vpu_stat =

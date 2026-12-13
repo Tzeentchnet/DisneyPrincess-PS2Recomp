@@ -725,6 +725,13 @@ void VU1Interpreter::resetScheduler()
     m_pendingHaltT = false;
 }
 
+bool VU1Interpreter::canRestartAtPc() const
+{
+    return m_lastRunEnded && !pipelinesPending() && !m_state.branchPending &&
+           !m_state.ebit && !m_state.haltAfterDelaySlot &&
+           m_efuResourceReady <= m_cycle;
+}
+
 void VU1Interpreter::reset()
 {
     std::memset(&m_state, 0, sizeof(m_state));
@@ -732,6 +739,7 @@ void VU1Interpreter::reset()
     m_state.q = 1.0f;
     m_state.r = 0x3F800000u;
     m_cycle = 0;
+    m_lastRunEnded = true;
     resetScheduler();
 }
 
@@ -1455,7 +1463,9 @@ void VU1Interpreter::finishXgkick()
     if (!m_xgkick.active)
         return;
 
-    if (m_activeMemory)
+    if (m_xgkickSink)
+        m_xgkickSink(m_xgkickSinkContext, m_xgkick.packet.data(), m_xgkick.totalBytes);
+    else if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
@@ -2614,6 +2624,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     }
     commitFlags();
     m_state.cycles = m_cycle;
+    m_lastRunEnded = programEnded;
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
 }

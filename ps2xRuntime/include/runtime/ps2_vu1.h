@@ -77,6 +77,20 @@ public:
     const VU1State &state() const { return m_state; }
     VU1XgkickDebugState xgkickDebugState() const;
 
+    // True when the last run ended its program (E bit, or a D/T halt) and
+    // left nothing in flight, so resume() is then the same as execute() at
+    // state().pc. A run stopped by its cycle budget is not restartable.
+    bool canRestartAtPc() const;
+
+    // Receives each finished XGKICK packet in place of PATH1 (replay and
+    // differential tests). Null restores PATH1.
+    using XgkickSink = void (*)(void *context, const uint8_t *packet, uint32_t bytes);
+    void setXgkickSink(XgkickSink sink, void *context)
+    {
+        m_xgkickSink = sink;
+        m_xgkickSinkContext = context;
+    }
+
 private:
     enum Pipeline : uint8_t
     {
@@ -284,6 +298,9 @@ private:
     bool m_stopRequested = false;
     bool m_pendingHaltD = false;
     bool m_pendingHaltT = false;
+    bool m_lastRunEnded = true;
+    XgkickSink m_xgkickSink = nullptr;
+    void *m_xgkickSinkContext = nullptr;
 
     void run(uint8_t *vuCode, uint32_t codeSize,
              uint8_t *vuData, uint32_t dataSize,

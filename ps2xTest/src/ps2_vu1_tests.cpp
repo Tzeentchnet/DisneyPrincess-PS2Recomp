@@ -4,10 +4,12 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
+#include "runtime/ps2_vu1_capture.h"
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <vector>
 
@@ -1746,6 +1748,114 @@ void register_ps2_vu1_tests()
                      "reserved opcode should retain the diagnostic PC");
             t.Equals(vu1.state().vi[1], 0,
                      "instruction following a reserved opcode must not execute");
+        });
+        tc.Run("VU1 program walk follows branches and stops at E and JR", [](TestCase &t)
+        {
+            namespace cap = ps2x::vu1capture;
+            std::vector<uint8_t> code(PS2_VU1_CODE_SIZE, 0u);
+            auto pair = [&](uint32_t index, uint32_t lower, uint32_t upper)
+            {
+                std::memcpy(code.data() + index * 8u, &lower, 4u);
+                std::memcpy(code.data() + index * 8u + 4u, &upper, 4u);
+            };
+            for (uint32_t i = 0; i < 16u; ++i)
+                pair(i, 0u, kVuUpperNop);
+            pair(1u, (0x29u << 25) | (1u << 11) | 3u, kVuUpperNop); // IBNE vi1, vi0 -> pair 5
+            pair(3u, 0u, kVuUpperNop | 0x40000000u);              // E bit; pair 4 is its delay slot
+            pair(5u, (0x24u << 25) | (2u << 11), kVuUpperNop);     // JR vi2; pair 6 is its delay slot
+
+            const cap::ProgramShape shape = cap::walkProgram(code.data(), PS2_VU1_CODE_SIZE, 0u);
+            t.Equals(shape.pairCount, 7u, "pairs 0-6 are reachable");
+            t.IsTrue(shape.pairs.test(4u) && shape.pairs.test(6u), "delay slots are part of the program");
+            t.IsTrue(!shape.pairs.test(7u), "nothing after a JR delay slot is reachable");
+
+            pair(8u, 0x12345678u, kVuUpperNop);
+            t.Equals(cap::walkProgram(code.data(), PS2_VU1_CODE_SIZE, 0u).signature, shape.signature,
+                     "code outside the program does not change its signature");
+            pair(6u, 0x12345678u, kVuUpperNop);
+            t.IsTrue(cap::walkProgram(code.data(), PS2_VU1_CODE_SIZE, 0u).signature != shape.signature,
+                     "code inside the program changes its signature");
+            t.IsTrue(cap::walkProgram(code.data(), PS2_VU1_CODE_SIZE, 8u).signature != shape.signature,
+                     "the entry is part of the signature");
+        });
+
+        tc.Run("VU1 capture records an execute and reads it back", [](TestCase &t)
+        {
+            namespace cap = ps2x::vu1capture;
+            const std::filesystem::path path =
+                std::filesystem::temp_directory_path() / "ps2x_vu1_capture_test.bin";
+
+            std::vector<uint8_t> code(PS2_VU1_CODE_SIZE, 0u);
+            std::vector<uint8_t> data(PS2_VU1_DATA_SIZE, 0u);
+            for (size_t i = 0; i < code.size(); ++i)
+                code[i] = static_cast<uint8_t>(i * 7u);
+            for (size_t i = 0; i < data.size(); ++i)
+                data[i] = static_cast<uint8_t>(i * 13u + 1u);
+
+            VU1State state{};
+            state.vf[5][2] = -3.5f;
+            state.vi[7] = 0x1234;
+            state.acc[1] = 9.0f;
+            state.q = 0.25f;
+            state.r = 0x3F812345u;
+            state.status = 0x3CFu;
+            state.clip = 0xABCDEFu;
+            state.dBitEnabled = true;
+
+            {
+                cap::Writer writer(path.string(), PS2_VU1_CODE_SIZE, PS2_VU1_DATA_SIZE, 2u);
+                t.IsTrue(writer.isOpen(), "capture file should open");
+                // Runs 1 and 2 are sampled, run 3 is only counted, and the
+                // image is written once.
+                for (int i = 0; i < 3; ++i)
+                {
+                    const bool sampled = writer.recordRun(cap::RunKind::Mscal, code.data(), 1u, data.data(),
+                                                          state, 0x40u, 0x100u, 0x80u, 65536u);
+                    t.Equals(sampled, i < 2, "only the 1st and 2nd runs are sampled");
+                    if (sampled && i == 0)
+                    {
+                        VU1State after = state;
+                        after.pc = 0x58u;
+                        after.vi[2] = 77;
+                        after.stoppedByT = true;
+                        writer.recordOutcome(after, data.data(), 123u);
+                    }
+                }
+                code[8] ^= 0xFFu;
+                writer.recordRun(cap::RunKind::Mscnt, code.data(), 2u, data.data(), state, 0x10u, 0u, 0u, 1000u);
+            }
+
+            cap::Capture capture;
+            std::string error;
+            t.IsTrue(cap::readCapture(path.string(), capture, error), "capture should read back: " + error);
+            t.Equals(capture.images.size(), size_t{2}, "each distinct image is stored once");
+            t.Equals(capture.runs.size(), size_t{3}, "two samples of the first entry and one of the second");
+            if (capture.runs.size() == 3u)
+            {
+                const cap::Run &run = capture.runs[0];
+                t.Equals(run.startPC, 0x40u, "entry PC should round-trip");
+                t.Equals(run.top, 0x100u, "TOP should round-trip");
+                t.Equals(run.itop, 0x80u, "ITOP should round-trip");
+                t.IsTrue(run.dBitEnabled && !run.tBitEnabled, "D/T enables should round-trip");
+                t.Equals(run.state.vf[5][2], -3.5f, "VF should round-trip");
+                t.Equals(run.state.vi[7], 0x1234, "VI should round-trip");
+                t.Equals(run.state.r, 0x3F812345u, "R should round-trip");
+                t.Equals(run.state.clip, 0xABCDEFu, "CLIP should round-trip");
+                t.IsTrue(run.data == data, "data memory should round-trip");
+                t.IsTrue(capture.images.at(run.imageHash) != capture.images.at(capture.runs[2].imageHash),
+                         "the changed image should be a different record");
+                t.Equals(capture.runs[2].maxCycles, 1000u, "cycle budget should round-trip");
+                t.IsTrue(capture.runs[2].kind == cap::RunKind::Mscnt, "run kind should round-trip");
+                t.IsTrue(run.hasOutcome && !capture.runs[1].hasOutcome, "the outcome belongs to the run before it");
+                t.Equals(run.outcome.state.pc, 0x58u, "outcome PC should round-trip");
+                t.Equals(run.outcome.state.vi[2], 77, "outcome registers should round-trip");
+                t.IsTrue(run.outcome.state.stoppedByT, "outcome T stop should round-trip");
+                t.Equals(run.outcome.cyclesTaken, uint64_t{123}, "cycles taken should round-trip");
+                t.Equals(run.outcome.dataHash, cap::hashImage(data.data(), data.size()),
+                         "outcome data hash should round-trip");
+            }
+            std::filesystem::remove(path);
+            std::filesystem::remove(path.string() + ".tsv");
         });
     });
 }
