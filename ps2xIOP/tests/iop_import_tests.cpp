@@ -10,9 +10,11 @@
 #include "emulator/imports/iop_sysclib.h"
 #include "emulator/imports/iop_timrman.h"
 #include "emulator/services/iop_module_loader.h"
+#include "emulator/imports/iop_vblank.h"
 #include "emulator/services/iop_rpc.h"
 #include "ps2x/iop/iop_host.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <chrono>
 #include <cstring>
@@ -512,6 +514,37 @@ namespace
             return false;
         const uint64_t plainDelay = startSpu2Dma(memory, false);
         return expect(plainDelay == 0x200u * 2u, "a plain SPU2 DMA should keep its bus-speed delay");
+    }
+
+    bool testVblankHandler()
+    {
+        IopMemory memory;
+        IopKernel kernel(memory);
+        IopVblank vblank(kernel);
+        IopCpuState cpu{};
+        cpu.gpr[4] = 0u; // vblank start
+        cpu.gpr[5] = 0x10u;
+        cpu.gpr[6] = 0x12340u;
+        cpu.gpr[7] = 0x45670u;
+        cpu.gpr[28] = 0x89AB0u;
+        if (!expect(vblank.dispatchImport(8u, cpu, 100u) && cpu.gpr[2] == 0u, "RegisterVblankHandler failed"))
+            return false;
+
+        const uint64_t first = vblank.nextEventCycle(UINT64_MAX);
+        RecordingExecutor executor;
+        executor.callbackResult = 1u;
+        vblank.serviceDue(first - 1u, executor);
+        if (!expect(executor.calls == 0u, "vblank handler ran early"))
+            return false;
+        vblank.serviceDue(first, executor);
+        if (!expect(executor.calls == 1u && executor.lastArgument == 0x45670u && executor.lastGp == 0x89AB0u,
+                    "vblank handler was not delivered") ||
+            !expect(vblank.nextEventCycle(UINT64_MAX) > first, "vblank handler was not rearmed"))
+            return false;
+
+        executor.callbackResult = 0u; // a handler returning zero unregisters itself
+        vblank.serviceDue(vblank.nextEventCycle(UINT64_MAX), executor);
+        return expect(vblank.nextEventCycle(UINT64_MAX) == UINT64_MAX, "zero return should unregister the handler");
     }
 
     bool testTimrmanPeriodicCallback()
@@ -1027,7 +1060,7 @@ int main()
         !testDmacmanDrivesSio2Dma() || !testSio2DualShock2() || !testSifGetOtherData() || !testUnalignedLoadPair() ||
         !testRpcServerKeepsItsThreadPriority() || !testDeleteThreadOnlyDeletesDormantThreads() || !testModuleStartArgumentsBuildArgv() ||
         !testPrintfAndSprintfExpandArguments() || !testLookCtypeTableClassifiesCharacters() ||
-        !testStdioPrintfFormatting() || !testDetachedSemaphoreWaitFailsExplicitly())
+        !testStdioPrintfFormatting() || !testDetachedSemaphoreWaitFailsExplicitly() || !testVblankHandler())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
     return 0;

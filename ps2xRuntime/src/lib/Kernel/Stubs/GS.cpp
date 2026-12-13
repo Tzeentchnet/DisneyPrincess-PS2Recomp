@@ -1,18 +1,29 @@
 #include "Common.h"
 #include "GS.h"
+#include "../Syscalls/System.h"
 #include "ps2_log.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
+#include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
 
 namespace ps2_stubs
 {
     namespace
     {
+        void applyGsRegPairs(PS2Runtime *runtime, const GsRegPairMem *pairs, size_t pairCount)
+        {
+            if (!runtime || !pairs || !runtime->syncCoreSubsystems())
+                return;
+            for (size_t i = 0; i < pairCount; ++i)
+            {
+                runtime->gs().writeRegister(static_cast<uint8_t>(pairs[i].reg & 0xFFu), pairs[i].value);
+            }
+        }
+
         uint64_t makeClearPrim(bool useContext2)
         {
-            return static_cast<uint64_t>(GS_PRIM_SPRITE) |
-                   (static_cast<uint64_t>(useContext2 ? 1u : 0u) << 9);
+            return static_cast<uint64_t>(GS_PRIM_SPRITE) | (static_cast<uint64_t>(useContext2 ? 1u : 0u) << 9);
         }
 
         uint64_t makeClearRgbaq(uint32_t rgba)
@@ -22,8 +33,7 @@ namespace ps2_stubs
 
         uint64_t makeClearXyz(int32_t x, int32_t y)
         {
-            return static_cast<uint64_t>(static_cast<uint16_t>(x << 4)) |
-                   (static_cast<uint64_t>(static_cast<uint16_t>(y << 4)) << 16);
+            return static_cast<uint64_t>(static_cast<uint16_t>(x << 4)) | (static_cast<uint64_t>(static_cast<uint16_t>(y << 4)) << 16);
         }
 
         void seedGsClearPacket(GsClearMem &clear,
@@ -1234,6 +1244,7 @@ namespace ps2_stubs
                 applyGsClearPacket(runtime, db.clear1);
         }
 
+        runtime->memory().gs().sdkPresentCount.fetch_add(1, std::memory_order_relaxed);
         setReturnS32(ctx, static_cast<int32_t>(which ^ 1u));
     }
 
@@ -1259,6 +1270,7 @@ namespace ps2_stubs
             applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw1), 8u);
         }
 
+        runtime->memory().gs().sdkPresentCount.fetch_add(1, std::memory_order_relaxed);
         setReturnS32(ctx, static_cast<int32_t>(which ^ 1u));
     }
 

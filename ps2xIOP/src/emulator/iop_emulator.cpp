@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <functional>
 #include <cctype>
+#include <cstdio>
+#include <exception>
 #include <map>
 #include <optional>
 #include <span>
@@ -133,6 +135,7 @@ namespace ps2x::iop::detail
             cdvd.reset();
             intrman.reset();
             timrman.reset();
+            vblank.reset();
             ioman.reset();
             pendingDmaInterrupts.clear();
             earliestDmaInterrupt = UINT64_MAX;
@@ -141,6 +144,7 @@ namespace ps2x::iop::detail
             totalCycles = 0;
             spu2Cycle = 0;
             spu2Output.clear();
+            idleUntil = 0;
             totalInstructions = 0;
             eeCycleCarry = 0;
             activeCpu = nullptr;
@@ -701,16 +705,26 @@ namespace ps2x::iop::detail
             try
             {
                 const uint64_t target = totalCycles + cycles;
+                // The EE calls this on every guest call. Until idleUntil there
+                // is nothing to wake, so the pass below would only move time.
+                if (target < idleUntil)
+                {
+                    totalCycles = target;
+                    return;
+                }
+                idleUntil = 0u;
                 while (totalCycles < target)
                 {
                     advanceSpu2();
+                    idleUntil = 0u;
                     servicePendingDmaInterrupts();
                     servicePendingGuestCallbacks();
                     timrman.serviceDue(totalCycles, *this);
+                    vblank.serviceDue(totalCycles, *this);
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {
-                        uint64_t nextWake = kernel.nextWakeCycle(target);
+                        uint64_t nextWake = kernel.nextWakeCycle(UINT64_MAX);
                         for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
                             nextWake = std::min(nextWake, completionCycle);
                         if (!pendingGuestCallbacks.empty())
@@ -718,6 +732,8 @@ namespace ps2x::iop::detail
                         nextWake = timrman.nextEventCycle(nextWake);
                         // AutoDMA completions fall on SPU2 block boundaries; sleeping past them starves streams.
                         nextWake = std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
+                        nextWake = vblank.nextEventCycle(nextWake);
+                        idleUntil = nextWake;
                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
                         continue;
                     }
@@ -728,9 +744,16 @@ namespace ps2x::iop::detail
                         ++totalCycles;
                 }
             }
+            catch (const std::exception &error)
+            {
+                std::fprintf(stderr,
+                             "[ps2xIOP][ERROR]: cycle scheduler exception: %s\n",
+                             error.what());
+            }
             catch (...)
             {
-                // Runtime scheduling must never throw through EeScheduler::accountCycles().
+                std::fprintf(stderr,
+                             "[ps2xIOP][ERROR]: cycle scheduler exception: unknown\n");
             }
         }
 
@@ -930,6 +953,7 @@ namespace ps2x::iop::detail
             // A removable IRX normally exposes a stop entry through module metadata. We do not guess it; terminate owned execution and release the image cleanly.
             kernel.terminateThreadsInRange(it->second.base, it->second.size);
             rpc.removeServersInRange(it->second.base, it->second.size);
+            vblank.removeHandlersInRange(it->second.base, it->second.size);
             imports.eraseRange(it->second.base, it->second.size);
             if (it->second.reserved)
                 (void)memory.freeAllocation(it->second.base);
@@ -966,6 +990,9 @@ namespace ps2x::iop::detail
         uint64_t totalCycles = 0;
         uint64_t spu2Cycle = 0;
         std::vector<int16_t> spu2Output;
+        // No IOP event is due before this cycle. Anything that can change IOP
+        // state from outside runCycles must zero it.
+        uint64_t idleUntil = 0;
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
         CpuState *activeCpu = nullptr;
@@ -992,16 +1019,19 @@ namespace ps2x::iop::detail
 
     ModuleLoadResult IopEmulator::loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
     {
+        m_impl->idleUntil = 0u;
         return m_impl->loadModule(path, arguments, argumentSize);
     }
 
     ModuleLoadResult IopEmulator::loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
     {
+        m_impl->idleUntil = 0u;
         return m_impl->loadModuleBuffer(guestAddress, arguments, argumentSize);
     }
 
     bool IopEmulator::stopModule(int32_t moduleId, int32_t *result)
     {
+        m_impl->idleUntil = 0u;
         return m_impl->stopModule(moduleId, result);
     }
 
@@ -1027,6 +1057,7 @@ namespace ps2x::iop::detail
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
     {
+        m_impl->idleUntil = 0u;
         return m_impl->handleRpc(request);
     }
 
@@ -1034,6 +1065,7 @@ namespace ps2x::iop::detail
                                        const void *packet,
                                        size_t packetSize)
     {
+        m_impl->idleUntil = 0u;
         return m_impl->rpc.handleSifCommand(commandId, packet, packetSize, *m_impl);
     }
 
@@ -1044,16 +1076,19 @@ namespace ps2x::iop::detail
 
     void IopEmulator::onSifTransfer(const SifTransfer &transfer)
     {
+        m_impl->idleUntil = 0u;
         m_impl->rpc.onSifTransfer(transfer);
     }
 
     uint32_t IopEmulator::allocateMemory(uint32_t size, uint32_t alignment)
     {
+        m_impl->idleUntil = 0u;
         return m_impl->memory.allocate(size, alignment);
     }
 
     bool IopEmulator::freeMemory(uint32_t address)
     {
+        m_impl->idleUntil = 0u;
         return m_impl->memory.freeAllocation(address);
     }
 
@@ -1065,12 +1100,14 @@ namespace ps2x::iop::detail
 
     bool IopEmulator::writeMemory(uint32_t address, const void *source, size_t size)
     {
+        m_impl->idleUntil = 0u;
         return isMemoryRange(address, size) &&
                m_impl->memory.writeRam(address, source, size);
     }
 
     bool IopEmulator::zeroMemory(uint32_t address, size_t size)
     {
+        m_impl->idleUntil = 0u;
         return isMemoryRange(address, size) &&
                m_impl->memory.zeroRam(address, size);
     }
