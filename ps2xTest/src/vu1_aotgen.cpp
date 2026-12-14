@@ -12,7 +12,9 @@
 // PC and runs VU1Interpreter::stepPair with that pair's decode as a
 // constant (Aot::step, one small function per pair), falling through to the
 // next pair, so it does exactly what the interpreter does with the decode,
-// hazard masks and latencies folded.
+// hazard masks and latencies folded. analyzeProgram then proves per pair which
+// of the interpreter's per-pair bookkeeping is dead (the operand interlock,
+// the VI backup for branches) and the step leaves it out.
 //
 // The output holds code from the game disc: keep it local.
 
@@ -64,6 +66,217 @@ namespace
         }
         std::sort(code.begin(), code.end());
         return code;
+    }
+
+    // What the analysis lets a pair's step leave out.
+    struct PairCuts
+    {
+        bool interlock = true;      // keep the wait for operands
+        bool branchViBackup = true; // keep a VI's old value for a branch next
+    };
+
+    struct ProgramCuts
+    {
+        std::map<uint16_t, PairCuts> pairs;
+        bool analyzed = false; // false: something the analysis does not model
+    };
+
+    // Proves per pair that bookkeeping the interpreter does on every pair is
+    // dead in this program.
+    //
+    // The program runs as a path through states (pair, role): a pair runs
+    // normally, as the delay slot of the branch before it, or as the delay
+    // slot after an E bit. Paths start at the entry, and also at every pair
+    // when the program has a JR or JALR, whose targets are unknown.
+    //
+    // Interlock: calculatePairReadyCycle waits only on a pipeline or on the
+    // four-cycle writes of the last three pairs issued. A pair needs neither
+    // when it waits on no pipeline and no state at most three issues before
+    // it writes what it reads, and no path start is within two issues (the
+    // scoreboard then still holds pairs from before the run).
+    //
+    // BranchViBackup: the old value is read only by a branch reading VI in
+    // the very next pair issued. A budget stop resumes at that same pair, but
+    // an ending program, a JR or a PC leaving the program can go anywhere.
+    ProgramCuts analyzeProgram(const VU1Interpreter &decoder, const Code &code)
+    {
+        constexpr uint32_t kPairMask = PS2_VU1_CODE_SIZE / 8u - 1u;
+        enum Role : uint32_t
+        {
+            Normal,
+            Delay,
+            EndDelay,
+            kRoles
+        };
+        struct Pair
+        {
+            VU1Interpreter::AotPairHazards hazards;
+            bool branch = false, direct = false, indirect = false, conditional = false;
+            bool readsViForBranch = false, endBit = false, haltBits = false;
+            uint32_t target = 0;
+        };
+
+        std::map<uint32_t, Pair> pairs;
+        bool hasIndirect = false;
+        for (const auto &[offset, words] : code)
+        {
+            const uint32_t lower = static_cast<uint32_t>(words);
+            const uint32_t upper = static_cast<uint32_t>(words >> 32);
+            Pair pair;
+            pair.hazards = decoder.aotPairHazards(lower, upper);
+            pair.endBit = (upper & 0x40000000u) != 0u;
+            pair.haltBits = (upper & 0x18000000u) != 0u;
+            if ((upper & 0x80000000u) == 0u) // with the I bit the lower word is data
+            {
+                const uint32_t op = (lower >> 25) & 0x7Fu;
+                pair.direct = op == 0x20u || op == 0x21u || op == 0x28u || op == 0x29u ||
+                              (op >= 0x2Cu && op <= 0x2Fu);
+                pair.indirect = op == 0x24u || op == 0x25u;
+                pair.branch = pair.direct || pair.indirect;
+                pair.conditional = op == 0x28u || op == 0x29u || (op >= 0x2Cu && op <= 0x2Fu);
+                pair.readsViForBranch = pair.conditional || pair.indirect;
+                const int32_t imm = static_cast<int32_t>(lower << 21) >> 21;
+                pair.target = static_cast<uint32_t>(static_cast<int32_t>(offset) + 1 + imm) & kPairMask;
+            }
+            hasIndirect |= pair.indirect;
+            pairs.emplace(offset, pair);
+        }
+
+        ProgramCuts cuts;
+        for (const auto &[offset, words] : code)
+            cuts.pairs[offset] = PairCuts{};
+
+        // Successors of a state. kOutside marks an end, an unknown target or
+        // a PC outside the program; the translated code returns there.
+        constexpr uint32_t kOutside = ~0u;
+        const auto state = [](uint32_t pair, Role role) { return pair * kRoles + role; };
+        bool modeled = true;
+        const auto successors = [&](uint32_t s)
+        {
+            std::vector<uint32_t> next;
+            const uint32_t at = s / kRoles;
+            const Role role = static_cast<Role>(s % kRoles);
+            const Pair &pair = pairs.at(at);
+            const uint32_t following = (at + 1u) & kPairMask;
+            const auto to = [&](uint32_t target, Role r)
+            { next.push_back(pairs.count(target) ? state(target, r) : kOutside); };
+            switch (role)
+            {
+            case Normal:
+                if (pair.endBit)
+                    to(following, EndDelay);
+                else if (pair.branch)
+                    to(following, Delay);
+                else
+                {
+                    to(following, Normal);
+                    if (pair.haltBits) // D/T halt when enabled
+                        next.push_back(kOutside);
+                }
+                break;
+            case Delay:
+            {
+                const Pair &branch = pairs.at((at - 1u) & kPairMask);
+                if (pair.branch || pair.endBit || pair.haltBits)
+                    modeled = false; // a branch or end in a delay slot
+                if (branch.direct)
+                    to(branch.target, Normal);
+                if (branch.conditional)
+                    to(following, Normal);
+                if (branch.indirect || branch.haltBits)
+                    next.push_back(kOutside);
+                break;
+            }
+            case EndDelay:
+                next.push_back(kOutside);
+                break;
+            default:
+                break;
+            }
+            return next;
+        };
+
+        // Reachable states, from every path start.
+        std::vector<uint32_t> starts{state(0u, Normal)};
+        if (hasIndirect)
+            for (const auto &[offset, pair] : pairs)
+                if (offset != 0u)
+                    starts.push_back(state(offset, Normal));
+        std::map<uint32_t, std::vector<uint32_t>> next, previous;
+        std::vector<uint32_t> work = starts;
+        std::set<uint32_t> seen(starts.begin(), starts.end());
+        while (!work.empty())
+        {
+            const uint32_t s = work.back();
+            work.pop_back();
+            std::vector<uint32_t> &out = next[s];
+            out = successors(s);
+            for (const uint32_t t : out)
+            {
+                if (t == kOutside)
+                    continue;
+                previous[t].push_back(s);
+                if (seen.insert(t).second)
+                    work.push_back(t);
+            }
+        }
+        if (!modeled)
+            return cuts;
+
+        // A start within this many issues before a state (0 = the state).
+        std::map<uint32_t, uint32_t> startDistance;
+        for (const uint32_t s : starts)
+            startDistance[s] = 0u;
+        for (uint32_t distance = 1; distance <= 2u; ++distance)
+            for (const auto &[s, d] : std::map<uint32_t, uint32_t>(startDistance))
+                if (d == distance - 1u)
+                    for (const uint32_t t : next[s])
+                        if (t != kOutside && !startDistance.count(t))
+                            startDistance[t] = distance;
+
+        for (auto &[offset, cut] : cuts.pairs)
+        {
+            cut.interlock = false;
+            cut.branchViBackup = false;
+        }
+        for (const uint32_t s : seen)
+        {
+            const uint32_t at = s / kRoles;
+            const Pair &pair = pairs.at(at);
+            PairCuts &cut = cuts.pairs.at(static_cast<uint16_t>(at));
+
+            if (pair.hazards.waitsOnPipeline || startDistance.count(s))
+                cut.interlock = true;
+            // The states at most three issues before this one.
+            std::set<uint32_t> window, frontier{s};
+            for (uint32_t depth = 0; depth < 3u && !cut.interlock; ++depth)
+            {
+                std::set<uint32_t> earlier;
+                for (const uint32_t f : frontier)
+                    for (const uint32_t p : previous[f])
+                        earlier.insert(p);
+                for (const uint32_t p : earlier)
+                {
+                    const auto &writes = pairs.at(p / kRoles).hazards;
+                    if ((writes.vfSlowWrites[0] & pair.hazards.vfReads[0]) != 0u ||
+                        (writes.vfSlowWrites[1] & pair.hazards.vfReads[1]) != 0u ||
+                        (writes.viSlowWrites & pair.hazards.viReads) != 0u)
+                        cut.interlock = true;
+                }
+                frontier = std::move(earlier);
+            }
+
+            for (const uint32_t t : next[s])
+                if (t == kOutside || pairs.at(t / kRoles).readsViForBranch)
+                    cut.branchViBackup = true;
+        }
+        // A pair no path reaches keeps everything.
+        for (auto &[offset, cut] : cuts.pairs)
+            if (!seen.count(state(offset, Normal)) && !seen.count(state(offset, Delay)) &&
+                !seen.count(state(offset, EndDelay)))
+                cut = PairCuts{};
+        cuts.analyzed = true;
+        return cuts;
     }
 
     void append(std::string &out, const char *format, ...)
@@ -127,7 +340,15 @@ namespace
         return out;
     }
 
-    void emitProgram(std::string &out, size_t index, const Code &code)
+    std::string stepName(size_t index, uint16_t offset, const PairCuts &cut)
+    {
+        std::string out;
+        append(out, "VU1Interpreter::Aot::step<VU1Interpreter::Aot::Pairs%zu::p%u, %s, %s>", index, offset,
+               cut.interlock ? "true" : "false", cut.branchViBackup ? "true" : "false");
+        return out;
+    }
+
+    void emitProgram(std::string &out, size_t index, const Code &code, const ProgramCuts &cuts)
     {
         append(out, "VU1Interpreter::PairStep VU1Interpreter::Aot::program%zu(VU1Interpreter &vu, uint32_t base, const AotArgs &a)\n{\n", index);
         append(out, "    for (;;)\n    {\n");
@@ -137,9 +358,9 @@ namespace
         {
             const uint16_t offset = code[i].first;
             append(out, "        case %u:\n", offset);
-            append(out, "            if (const PairStep step = Aot::step<Pairs%zu::p%u>(vu, a); step != PairStep::Continue)\n"
+            append(out, "            if (const PairStep step = %s(vu, a); step != PairStep::Continue)\n"
                         "                return step;\n",
-                   index, offset);
+                   stepName(index, offset, cuts.pairs.at(offset)).c_str());
             const bool nextFollows = i + 1 < code.size() && code[i + 1].first == offset + 1u;
             if (nextFollows)
                 append(out, "            if (vu.m_state.pc != ((base + %uu) & 0x3FFFu))\n"
@@ -232,21 +453,23 @@ int main(int argc, char **argv)
 
     std::string header = banner + "#ifndef PS2X_VU1_AOT_H\n#define PS2X_VU1_AOT_H\n\n";
     append(header, "struct VU1Interpreter::Aot\n{\n    using Pair = DecodedInstructionPair;\n\n"
-                   "    // One pair, with its decode folded in. Defined and explicitly\n"
+                   "    // One pair, with its decode folded in and the bookkeeping the\n"
+                   "    // analysis proved dead left out. Defined and explicitly\n"
                    "    // instantiated only in the part files, a few dozen pairs each.\n"
-                   "    template <const Pair &P>\n"
+                   "    template <const Pair &P, bool Interlock, bool BranchViBackup>\n"
                    "    static PairStep step(VU1Interpreter &vu, const AotArgs &a);\n\n");
     for (size_t i = 0; i < ordered.size(); ++i)
         append(header, "    struct Pairs%zu;\n    static PairStep program%zu(VU1Interpreter &vu, uint32_t base, const AotArgs &a);\n", i, i);
     append(header, "    static const AotProgram programs[%zu];\n", ordered.size());
     append(header, "    static constexpr size_t programCount = %zu;\n};\n\n", ordered.size());
     append(header, "#ifdef PS2X_VU1_AOT_DEFINE_STEP\n"
-                   "template <const VU1Interpreter::Aot::Pair &P>\n"
+                   "template <const VU1Interpreter::Aot::Pair &P, bool Interlock, bool BranchViBackup>\n"
                    "VU_NOINLINE VU1Interpreter::PairStep VU1Interpreter::Aot::step(VU1Interpreter &vu, const AotArgs &a)\n"
                    "{\n"
                    "    if (vu.m_cycle >= a.budgetEnd || vu.m_stopRequested)\n"
                    "        return PairStep::Stop;\n"
-                   "    return vu.stepPair<false>(P, a.vuData, a.dataSize, *a.gs, a.memory, 0x4000u, a.budgetEnd);\n"
+                   "    return vu.stepPair<false, Interlock, BranchViBackup>(P, a.vuData, a.dataSize, *a.gs, a.memory,\n"
+                   "                                                         0x4000u, a.budgetEnd);\n"
                    "}\n"
                    "#endif\n\n#endif\n");
     ok &= writeIfChanged(dir / "vu1_aot.h", header);
@@ -274,9 +497,17 @@ int main(int argc, char **argv)
 
     VU1Interpreter decoder(VU1Interpreter::Unit::VU1);
     std::set<std::string> expected = {"vu1_aot.h", "vu1_aot_programs.cpp"};
+    size_t unanalyzed = 0, interlockCut = 0, backupCut = 0;
     for (size_t i = 0; i < ordered.size(); ++i)
     {
         const Code &code = ordered[i]->code;
+        const ProgramCuts cuts = analyzeProgram(decoder, code);
+        unanalyzed += cuts.analyzed ? 0u : 1u;
+        for (const auto &[offset, cut] : cuts.pairs)
+        {
+            interlockCut += cut.interlock ? 0u : 1u;
+            backupCut += cut.branchViBackup ? 0u : 1u;
+        }
         const std::string stem = "vu1_aot_program_" + std::to_string(i);
         const std::string pairsName = "vu1_aot_pairs_" + std::to_string(i) + ".h";
         expected.insert(pairsName);
@@ -285,7 +516,7 @@ int main(int argc, char **argv)
         std::string source = banner + includes + "#include \"" + pairsName + "\"\n\n";
         append(source, "// %zu pairs, seen at %zu addresses in %zu sampled runs.\n",
                code.size(), ordered[i]->placements, ordered[i]->samples);
-        emitProgram(source, i, code);
+        emitProgram(source, i, code, cuts);
         expected.insert(stem + ".cpp");
         ok &= writeIfChanged(dir / (stem + ".cpp"), source);
 
@@ -295,9 +526,9 @@ int main(int argc, char **argv)
                                      "#include \"" + pairsName + "\"\n\n";
             for (size_t k = first; k < std::min(code.size(), first + kPairsPerPart); ++k)
                 append(partSource,
-                       "template VU1Interpreter::PairStep VU1Interpreter::Aot::step<VU1Interpreter::Aot::Pairs%zu::p%u>(\n"
+                       "template VU1Interpreter::PairStep %s(\n"
                        "    VU1Interpreter &, const VU1Interpreter::AotArgs &);\n",
-                       i, code[k].first);
+                       stepName(i, code[k].first, cuts.pairs.at(code[k].first)).c_str());
             const std::string partName = stem + "_part" + std::to_string(part) + ".cpp";
             expected.insert(partName);
             ok &= writeIfChanged(dir / partName, partSource);
@@ -317,5 +548,7 @@ int main(int argc, char **argv)
     }
 
     std::printf("programs=%zu pairs=%zu -> %s\n", ordered.size(), totalPairs, outDir.c_str());
+    std::printf("unanalyzed_programs=%zu interlock_cut=%zu branch_vi_backup_cut=%zu\n",
+                unanalyzed, interlockCut, backupCut);
     return 0;
 }

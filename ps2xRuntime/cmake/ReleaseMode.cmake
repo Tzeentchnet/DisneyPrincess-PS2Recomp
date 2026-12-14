@@ -43,6 +43,10 @@ function(EnableFastReleaseMode TargetName)
 
     if(IPO_SUPPORTED)
         set_property(TARGET ${TargetName} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        # GCC otherwise compiles the whole link-time partition set serially.
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_link_options(${TargetName} PRIVATE $<$<CONFIG:Release>:-flto=auto>)
+        endif()
     else()
         message(WARNING "Interprocedural optimization not supported: ${ipo_error}")
     endif()

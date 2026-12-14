@@ -1731,6 +1731,21 @@ std::string VU1Interpreter::aotPairInitializer(uint32_t lower, uint32_t upper) c
     return text;
 }
 
+VU1Interpreter::AotPairHazards VU1Interpreter::aotPairHazards(uint32_t lower, uint32_t upper) const
+{
+    uint8_t code[8];
+    std::memcpy(code, &lower, 4u);
+    std::memcpy(code + 4, &upper, 4u);
+    const DecodedInstructionPair d = decodeInstructionPair(code, 0u);
+    AotPairHazards hazards;
+    hazards.vfReads = d.vfReads;
+    hazards.vfSlowWrites = d.vfWrites; // every VF write has the FMAC latency
+    hazards.viReads = d.viReads;
+    hazards.viSlowWrites = d.viSlowWrites;
+    hazards.waitsOnPipeline = d.lowerHas(DecodedInstructionPair::ResourceWaitMask);
+    return hazards;
+}
+
 // PS2X_TRACE_VU_VF / PS2X_TRACE_VU_VI: report a traced register written by
 // the pair just issued.
 void VU1Interpreter::traceIssuedPair(const DecodedInstructionPair &decoded, uint8_t writtenVi)

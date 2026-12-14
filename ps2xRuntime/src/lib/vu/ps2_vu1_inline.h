@@ -720,7 +720,7 @@ VU_FORCE_INLINE void VU1Interpreter::markPairWrites(const DecodedInstructionPair
 // One pair of run(): wait for its operands, issue it, and advance the clock.
 // Translated microprograms (VU1Interpreter::Aot) call it with a constant pair,
 // so they do exactly what the interpreter does.
-template <bool Tracing>
+template <bool Tracing, bool Interlock, bool BranchViBackup>
 VU_FORCE_INLINE VU1Interpreter::PairStep VU1Interpreter::stepPair(
     const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize,
     GS &gs, PS2Memory *memory, uint32_t codeSize, uint64_t budgetEnd)
@@ -735,16 +735,22 @@ VU_FORCE_INLINE VU1Interpreter::PairStep VU1Interpreter::stepPair(
         return PairStep::Stop;
     }
 
-    uint64_t readyCycle = calculatePairReadyCycle(decoded);
-    while (readyCycle > m_cycle)
+    // Without Interlock the caller has proved calculatePairReadyCycle returns
+    // m_cycle: no pipeline wait, and no pair that can be among the last three
+    // issued writes, with the FMAC latency, anything this one reads.
+    if constexpr (Interlock)
     {
-        if (readyCycle >= budgetEnd)
+        uint64_t readyCycle = calculatePairReadyCycle(decoded);
+        while (readyCycle > m_cycle)
         {
-            advanceTo(budgetEnd);
-            break;
+            if (readyCycle >= budgetEnd)
+            {
+                advanceTo(budgetEnd);
+                break;
+            }
+            advanceTo(readyCycle);
+            readyCycle = calculatePairReadyCycle(decoded);
         }
-        advanceTo(readyCycle);
-        readyCycle = calculatePairReadyCycle(decoded);
     }
     if (m_cycle >= budgetEnd)
         return PairStep::Stop;
@@ -796,7 +802,9 @@ VU_FORCE_INLINE VU1Interpreter::PairStep VU1Interpreter::stepPair(
     // can never be observed. (Flags, Q, P and stores are not interlocked
     // and keep their pipelines.)
     markPairWrites(decoded);
-    if (writtenVi != 0u &&
+    // Without BranchViBackup the caller has proved the next pair issued (in
+    // this run, or in a resume after a budget stop) is not a branch reading VI.
+    if (BranchViBackup && writtenVi != 0u &&
         decoded.lowerHas(DecodedInstructionPair::DelaysNextBranchRead))
         recordViWriteForBranch(writtenVi, oldVi);
 

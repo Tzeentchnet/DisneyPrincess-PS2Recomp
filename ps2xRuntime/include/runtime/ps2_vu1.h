@@ -99,6 +99,19 @@ public:
     // generated code passes to the same step as the interpreter.
     std::string aotPairInitializer(uint32_t lower, uint32_t upper) const;
 
+    // For the translator's interlock analysis: what the pair reads, the
+    // writes that can stall a later pair (the four-cycle ones), and whether
+    // it also waits on a pipeline (FDIV, EFU, Q, P, XGKICK).
+    struct AotPairHazards
+    {
+        std::array<uint64_t, 2> vfReads{};
+        std::array<uint64_t, 2> vfSlowWrites{};
+        uint16_t viReads = 0;
+        uint16_t viSlowWrites = 0;
+        bool waitsOnPipeline = false;
+    };
+    AotPairHazards aotPairHazards(uint32_t lower, uint32_t upper) const;
+
     // Receives each finished XGKICK packet in place of PATH1 (replay and
     // differential tests). Null restores PATH1.
     using XgkickSink = void (*)(void *context, const uint8_t *packet, uint32_t bytes);
@@ -347,7 +360,10 @@ private:
     void run(uint8_t *vuCode, uint32_t codeSize,
              uint8_t *vuData, uint32_t dataSize,
              GS &gs, PS2Memory *memory, uint32_t maxCycles);
-    template <bool Tracing>
+    // Translated code turns off what its analysis proves dead: Interlock, the
+    // wait for operands, and BranchViBackup, keeping a VI's old value for a
+    // branch in the next pair.
+    template <bool Tracing, bool Interlock = true, bool BranchViBackup = true>
     PairStep stepPair(const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize,
                       GS &gs, PS2Memory *memory, uint32_t codeSize, uint64_t budgetEnd);
     void traceIssuedPair(const DecodedInstructionPair &decoded, uint8_t writtenVi);
