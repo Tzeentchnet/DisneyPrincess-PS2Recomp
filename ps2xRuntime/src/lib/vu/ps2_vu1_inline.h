@@ -292,7 +292,7 @@ VU_FORCE_INLINE void VU1Interpreter::commitFlags()
 // The common FMAC case: every destination lane's float result is already the
 // exact one after clamping, so its flags follow from sign and zero alone.
 // Anything near a range limit, or a cancellation to zero, takes applyFmacDest.
-template <uint8_t Kind>
+template <uint8_t Kind, bool ElideFlags>
 VU_FORCE_INLINE void VU1Interpreter::execFmac(const UpperInstruction &upper, uint32_t instruction)
 {
     constexpr uint8_t index = (Kind & ~UpperKind::WritesAcc) - UpperKind::Fmac;
@@ -411,25 +411,36 @@ VU_FORCE_INLINE void VU1Interpreter::execFmac(const UpperInstruction &upper, uin
     if (upper.lanes == 0u)
         return;
 
-    FlagPipelineEntry *const flags = pushFlags();
-    if (!flags) [[unlikely]]
+    const int zeroLanes = zero & upper.lanes;
+    const int negativeLanes = _mm_movemask_ps(result) & upper.lanes;
+    const uint32_t status = (zeroLanes != 0 ? 0x1u : 0u) | (negativeLanes != 0 ? 0x2u : 0u);
+    if constexpr (ElideFlags)
     {
-        reportReservedInstruction(true, 0xFFFFFFFFu);
+        // A later FMAC replaces this MAC and status before anything can read
+        // them (the translator's analysis); only the sticky bits remain.
+        m_pendingSticky |= status | productSticky;
     }
     else
     {
-        const int zeroLanes = zero & upper.lanes;
-        const int negativeLanes = _mm_movemask_ps(result) & upper.lanes;
-        flags->mac = kReverseLanes[zeroLanes] | (static_cast<uint32_t>(kReverseLanes[negativeLanes]) << 4);
-        flags->status = (zeroLanes != 0 ? 0x1u : 0u) | (negativeLanes != 0 ? 0x2u : 0u);
-        flags->extraSticky = productSticky;
-        flags->writesMac = true;
-        flags->writesStatus = true;
+        FlagPipelineEntry *const flags = pushFlags();
+        if (!flags) [[unlikely]]
+        {
+            reportReservedInstruction(true, 0xFFFFFFFFu);
+        }
+        else
+        {
+            flags->mac = kReverseLanes[zeroLanes] | (static_cast<uint32_t>(kReverseLanes[negativeLanes]) << 4);
+            flags->status = status;
+            flags->extraSticky = productSticky | takePendingSticky();
+            flags->writesMac = true;
+            flags->writesStatus = true;
+        }
     }
 
     writeLanes(destination, result, upper.lanes);
 }
 
+template <bool ElideFlags>
 VU_FORCE_INLINE void VU1Interpreter::execUpperDecoded(const DecodedInstructionPair &decoded)
 {
     const UpperInstruction &op = decoded.upperOp;
@@ -443,10 +454,10 @@ VU_FORCE_INLINE void VU1Interpreter::execUpperDecoded(const DecodedInstructionPa
         return;
 #define VU_FMAC(operation, source)                                                      \
     case UpperKind::fmac(FmacOp::operation, FmacSource::source, false):                 \
-        execFmac<UpperKind::fmac(FmacOp::operation, FmacSource::source, false)>(op, decoded.upper); \
+        execFmac<UpperKind::fmac(FmacOp::operation, FmacSource::source, false), ElideFlags>(op, decoded.upper); \
         return;                                                                         \
     case UpperKind::fmac(FmacOp::operation, FmacSource::source, true):                  \
-        execFmac<UpperKind::fmac(FmacOp::operation, FmacSource::source, true)>(op, decoded.upper); \
+        execFmac<UpperKind::fmac(FmacOp::operation, FmacSource::source, true), ElideFlags>(op, decoded.upper); \
         return;
 #define VU_FMAC_SOURCES(operation) \
     VU_FMAC(operation, Broadcast)  \
@@ -720,7 +731,7 @@ VU_FORCE_INLINE void VU1Interpreter::markPairWrites(const DecodedInstructionPair
 // One pair of run(): wait for its operands, issue it, and advance the clock.
 // Translated microprograms (VU1Interpreter::Aot) call it with a constant pair,
 // so they do exactly what the interpreter does.
-template <bool Tracing, bool Interlock, bool BranchViBackup>
+template <bool Tracing, bool Interlock, bool BranchViBackup, bool ElideFlags>
 VU_FORCE_INLINE VU1Interpreter::PairStep VU1Interpreter::stepPair(
     const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize,
     GS &gs, PS2Memory *memory, uint32_t codeSize, uint64_t budgetEnd)
@@ -760,12 +771,12 @@ VU_FORCE_INLINE VU1Interpreter::PairStep VU1Interpreter::stepPair(
 
     if (decoded.isPlain()) [[likely]]
     {
-        execUpperDecoded(decoded);
+        execUpperDecoded<ElideFlags>(decoded);
         execLowerDecoded(decoded, vuData, dataSize, gs, memory);
     }
     else if ((decoded.upper & 0x80000000u) != 0u)
     {
-        execUpperDecoded(decoded);
+        execUpperDecoded<ElideFlags>(decoded);
         float immediate = 0.0f;
         std::memcpy(&immediate, &decoded.lower, sizeof(immediate));
         m_state.i = normalizeOperand(immediate);
@@ -778,7 +789,7 @@ VU_FORCE_INLINE VU1Interpreter::PairStep VU1Interpreter::stepPair(
         std::memcpy(oldVf,
                     m_state.vf[upperVfShadowReg],
                     sizeof(oldVf));
-        execUpperDecoded(decoded);
+        execUpperDecoded<ElideFlags>(decoded);
         std::memcpy(upperVf,
                     m_state.vf[upperVfShadowReg],
                     sizeof(upperVf));

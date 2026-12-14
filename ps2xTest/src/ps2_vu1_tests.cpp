@@ -1779,6 +1779,35 @@ void register_ps2_vu1_tests()
                      "the entry is part of the signature");
         });
 
+        tc.Run("VU1 translator hazards classify flag updates, flag reads and cycle bounds", [](TestCase &t)
+        {
+            // The flag analysis of translated programs relies on these.
+            VU1Interpreter vu(VU1Interpreter::Unit::VU1);
+            const uint32_t add = makeVuUpper(0x28u, 0xFu, 3u, 2u, 1u); // ADD.xyzw vf1, vf2, vf3
+            const uint32_t plain = makeVuIaddiu(1u, 0u, 1);
+            const uint32_t fsand = makeVuFlagImmediate(0x16u, 1u, 0x0FFu);
+
+            auto h = vu.aotPairHazards(plain, add);
+            t.IsTrue(h.fmacFlags, "an FMAC with lanes queues MAC and status");
+            t.IsTrue(!h.readsFlags && !h.reserved, "IADDIU neither reads flags nor is reserved");
+            t.Equals(h.maxCycles, 4u, "a plain pair takes its issue cycle plus at most a three-cycle interlock");
+
+            h = vu.aotPairHazards(plain, makeVuUpper(0x28u, 0u, 3u, 2u, 1u));
+            t.IsTrue(!h.fmacFlags, "an FMAC writing no lane queues no flags");
+            h = vu.aotPairHazards(plain, makeVuUpper(0x2Bu, 0xFu, 3u, 2u, 1u)); // MAX
+            t.IsTrue(!h.fmacFlags, "MAX sets no flags");
+
+            h = vu.aotPairHazards(fsand, kVuUpperNop);
+            t.IsTrue(h.readsFlags && !h.fmacFlags, "FSAND reads flags");
+            h = vu.aotPairHazards(makeVuFlagImmediate(0x15u, 0u, 0x0C0u), kVuUpperNop);
+            t.IsTrue(h.readsFlags, "FSSET counts as a flag access");
+            h = vu.aotPairHazards(fsand, add | 0x80000000u);
+            t.IsTrue(!h.readsFlags && h.fmacFlags, "with the I bit the lower word is data");
+
+            h = vu.aotPairHazards(makeVuDiv(1u, 2u, 0u, 0u), kVuUpperNop);
+            t.Equals(h.maxCycles, 4u + 13u, "an FDIV op may wait out the 13-cycle divider");
+        });
+
         tc.Run("VU1 capture records an execute and reads it back", [](TestCase &t)
         {
             namespace cap = ps2x::vu1capture;

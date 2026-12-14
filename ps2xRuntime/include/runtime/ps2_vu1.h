@@ -109,6 +109,15 @@ public:
         uint16_t viReads = 0;
         uint16_t viSlowWrites = 0;
         bool waitsOnPipeline = false;
+        // For the flag analysis: the upper is an FMAC that always queues a
+        // MAC and status update (it writes at least one lane); the lower
+        // reads or sets flags (FCEQ..FCGET); the pair stops as reserved.
+        bool fmacFlags = false;
+        bool readsFlags = false;
+        bool reserved = false;
+        // At most this many cycles from the pair's issue check to the next
+        // pair's: one, plus the longest wait for operands and pipelines.
+        uint32_t maxCycles = 1;
     };
     AotPairHazards aotPairHazards(uint32_t lower, uint32_t upper) const;
 
@@ -318,6 +327,7 @@ private:
     // up, and when the program stops.
     uint32_t m_flagHead = 0;
     uint32_t m_flagCount = 0;
+    uint32_t m_pendingSticky = 0;
     // Occupied slots per pipeline (bit i = entry i valid); commits walk set
     // bits in ascending slot order, the same order as a full array scan.
     uint32_t m_efuMask = 0;
@@ -361,9 +371,11 @@ private:
              uint8_t *vuData, uint32_t dataSize,
              GS &gs, PS2Memory *memory, uint32_t maxCycles);
     // Translated code turns off what its analysis proves dead: Interlock, the
-    // wait for operands, and BranchViBackup, keeping a VI's old value for a
-    // branch in the next pair.
-    template <bool Tracing, bool Interlock = true, bool BranchViBackup = true>
+    // wait for operands, BranchViBackup, keeping a VI's old value for a
+    // branch in the next pair, and with ElideFlags the FMAC's MAC and status
+    // update, which a later FMAC replaces before anything can see it (only
+    // its sticky bits are kept, in m_pendingSticky).
+    template <bool Tracing, bool Interlock = true, bool BranchViBackup = true, bool ElideFlags = false>
     PairStep stepPair(const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize,
                       GS &gs, PS2Memory *memory, uint32_t codeSize, uint64_t budgetEnd);
     void traceIssuedPair(const DecodedInstructionPair &decoded, uint8_t writtenVi);
@@ -393,9 +405,19 @@ private:
     void updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest, uint32_t extraSticky);
     FlagPipelineEntry *pushFlags();
     void commitFlags();
-    template <uint8_t Kind>
+    template <uint8_t Kind, bool ElideFlags = false>
     void execFmac(const UpperInstruction &op, uint32_t instruction);
+    template <bool ElideFlags = false>
     void execUpperDecoded(const DecodedInstructionPair &decoded);
+    // Sticky status bits of elided FMAC flag updates, in the low-bit form of
+    // FlagPipelineEntry::extraSticky; the next MAC and status update queued
+    // takes them.
+    uint32_t takePendingSticky()
+    {
+        const uint32_t sticky = m_pendingSticky;
+        m_pendingSticky = 0u;
+        return sticky;
+    }
     void execLowerDecoded(const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize,
                           GS &gs, PS2Memory *memory);
     void queueFsset(uint16_t immediate);

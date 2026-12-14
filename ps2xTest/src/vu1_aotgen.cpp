@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -73,11 +74,16 @@ namespace
     {
         bool interlock = true;      // keep the wait for operands
         bool branchViBackup = true; // keep a VI's old value for a branch next
+        bool elideFlags = false;    // drop the FMAC's MAC and status update
     };
 
     struct ProgramCuts
     {
         std::map<uint16_t, PairCuts> pairs;
+        // Pairs that first check the cycle budget covers the code up to the
+        // next such pair, with that bound; when it does not, the program
+        // exits to the interpreter there.
+        std::map<uint16_t, uint64_t> budgetChecks;
         bool analyzed = false; // false: something the analysis does not model
     };
 
@@ -98,6 +104,21 @@ namespace
     // BranchViBackup: the old value is read only by a branch reading VI in
     // the very next pair issued. A budget stop resumes at that same pair, but
     // an ending program, a JR or a PC leaving the program can go anywhere.
+    //
+    // ElideFlags: an FMAC queues its MAC and status for four cycles later.
+    // When on every path another FMAC queues them again, and from this pair
+    // until that one has landed (three pairs after it) nothing can look at
+    // the flags, this pair's MAC and status are never seen. Its sticky bits
+    // are: they go to m_pendingSticky and land with the next update, which
+    // gives the same status. What can look: a lower FCEQ..FCGET (FSSET and
+    // FCSET included), a reserved pair, leaving the program, and a budget
+    // stop, which can come before any pair. So budget stops are excluded:
+    // at the entry and at the target of every backward edge (every loop
+    // passes one) the program checks that the budget covers the code up to
+    // the next such pair, and exits to the interpreter there if not. Those
+    // pairs count as looking at the flags, so the interpreter finds them
+    // exact. (A malformed XGKICK packet raises a stop request mid-transfer;
+    // that stop, already a fatal error, can show elided flags.)
     ProgramCuts analyzeProgram(const VU1Interpreter &decoder, const Code &code)
     {
         constexpr uint32_t kPairMask = PS2_VU1_CODE_SIZE / 8u - 1u;
@@ -276,6 +297,100 @@ namespace
                 !seen.count(state(offset, EndDelay)))
                 cut = PairCuts{};
         cuts.analyzed = true;
+
+        // Flags. Budget checks go at path starts and backward-edge targets.
+        bool anyReserved = false;
+        for (const auto &[offset, pair] : pairs)
+            anyReserved |= pair.hazards.reserved;
+        if (anyReserved)
+            return cuts;
+        std::set<uint32_t> checkPairs;
+        for (const uint32_t s : starts)
+            checkPairs.insert(s / kRoles);
+        for (const uint32_t s : seen)
+            for (const uint32_t t : next[s])
+                if (t != kOutside && t / kRoles <= s / kRoles)
+                    checkPairs.insert(t / kRoles);
+        const auto looks = [&](uint32_t t)
+        {
+            if (t == kOutside)
+                return true;
+            const uint32_t at = t / kRoles;
+            return checkPairs.count(at) != 0u || pairs.at(at).hazards.readsFlags;
+        };
+        // From a state after the elided FMAC: no look before the next FMAC
+        // update, nor in it or the three pairs after it. Every cycle passes
+        // a budget check, which looks, so the search ends.
+        std::map<std::pair<uint32_t, uint32_t>, bool> memo;
+        std::function<bool(uint32_t, uint32_t)> unseen = [&](uint32_t t, uint32_t clean) -> bool
+        {
+            // clean: 0 = still before the next update, else pairs left to keep clean + 1
+            if (clean == 1u)
+                return true;
+            if (looks(t))
+                return false;
+            const auto key = std::make_pair(t, clean);
+            if (const auto known = memo.find(key); known != memo.end())
+                return known->second;
+            memo[key] = false;
+            const uint32_t after = clean != 0u ? clean - 1u : (pairs.at(t / kRoles).hazards.fmacFlags ? 4u : 0u);
+            bool result = true;
+            for (const uint32_t u : next[t])
+                result = result && unseen(u, after);
+            memo[key] = result;
+            return result;
+        };
+        std::map<uint32_t, bool> elidable; // per pair: every reachable state
+        for (const uint32_t s : seen)
+        {
+            const uint32_t at = s / kRoles;
+            const Pair &pair = pairs.at(at);
+            bool ok = pair.hazards.fmacFlags && !pair.hazards.readsFlags;
+            for (const uint32_t u : next[s])
+                ok = ok && unseen(u, 0u);
+            const auto [it, inserted] = elidable.emplace(at, ok);
+            if (!inserted)
+                it->second = it->second && ok;
+        }
+        for (const auto &[at, ok] : elidable)
+            cuts.pairs.at(static_cast<uint16_t>(at)).elideFlags = ok;
+
+        // The budget a check needs: the most cycles from it to the next check
+        // (or out of the program). Edges that skip checks go forward, so this
+        // is a longest path in a DAG.
+        std::map<uint32_t, std::pair<uint64_t, bool>> region; // state -> cycles, holds an elided pair
+        std::function<std::pair<uint64_t, bool>(uint32_t)> measure = [&](uint32_t s) -> std::pair<uint64_t, bool>
+        {
+            if (const auto known = region.find(s); known != region.end())
+                return known->second;
+            const uint32_t at = s / kRoles;
+            std::pair<uint64_t, bool> result{0u, cuts.pairs.at(static_cast<uint16_t>(at)).elideFlags};
+            for (const uint32_t u : next[s])
+            {
+                if (u == kOutside || checkPairs.count(u / kRoles))
+                    continue;
+                const auto [cycles, elided] = measure(u);
+                result.first = std::max(result.first, cycles);
+                result.second = result.second || elided;
+            }
+            result.first += pairs.at(at).hazards.maxCycles;
+            region[s] = result;
+            return result;
+        };
+        for (const uint32_t at : checkPairs)
+        {
+            uint64_t bound = 0u;
+            bool needed = false;
+            for (uint32_t role = 0; role < kRoles; ++role)
+                if (seen.count(state(at, static_cast<Role>(role))))
+                {
+                    const auto [cycles, elided] = measure(state(at, static_cast<Role>(role)));
+                    bound = std::max(bound, cycles);
+                    needed = needed || elided;
+                }
+            if (needed)
+                cuts.budgetChecks[static_cast<uint16_t>(at)] = bound;
+        }
         return cuts;
     }
 
@@ -343,8 +458,9 @@ namespace
     std::string stepName(size_t index, uint16_t offset, const PairCuts &cut)
     {
         std::string out;
-        append(out, "VU1Interpreter::Aot::step<VU1Interpreter::Aot::Pairs%zu::p%u, %s, %s>", index, offset,
-               cut.interlock ? "true" : "false", cut.branchViBackup ? "true" : "false");
+        append(out, "VU1Interpreter::Aot::step<VU1Interpreter::Aot::Pairs%zu::p%u, %s, %s, %s>", index, offset,
+               cut.interlock ? "true" : "false", cut.branchViBackup ? "true" : "false",
+               cut.elideFlags ? "true" : "false");
         return out;
     }
 
@@ -358,6 +474,10 @@ namespace
         {
             const uint16_t offset = code[i].first;
             append(out, "        case %u:\n", offset);
+            if (const auto check = cuts.budgetChecks.find(offset); check != cuts.budgetChecks.end())
+                append(out, "            if (vu.m_cycle + %" PRIu64 "u > a.budgetEnd)\n"
+                            "                return PairStep::Exit; // the budget may run out with flags elided\n",
+                       check->second);
             append(out, "            if (const PairStep step = %s(vu, a); step != PairStep::Continue)\n"
                         "                return step;\n",
                    stepName(index, offset, cuts.pairs.at(offset)).c_str());
@@ -456,20 +576,20 @@ int main(int argc, char **argv)
                    "    // One pair, with its decode folded in and the bookkeeping the\n"
                    "    // analysis proved dead left out. Defined and explicitly\n"
                    "    // instantiated only in the part files, a few dozen pairs each.\n"
-                   "    template <const Pair &P, bool Interlock, bool BranchViBackup>\n"
+                   "    template <const Pair &P, bool Interlock, bool BranchViBackup, bool ElideFlags>\n"
                    "    static PairStep step(VU1Interpreter &vu, const AotArgs &a);\n\n");
     for (size_t i = 0; i < ordered.size(); ++i)
         append(header, "    struct Pairs%zu;\n    static PairStep program%zu(VU1Interpreter &vu, uint32_t base, const AotArgs &a);\n", i, i);
     append(header, "    static const AotProgram programs[%zu];\n", ordered.size());
     append(header, "    static constexpr size_t programCount = %zu;\n};\n\n", ordered.size());
     append(header, "#ifdef PS2X_VU1_AOT_DEFINE_STEP\n"
-                   "template <const VU1Interpreter::Aot::Pair &P, bool Interlock, bool BranchViBackup>\n"
+                   "template <const VU1Interpreter::Aot::Pair &P, bool Interlock, bool BranchViBackup, bool ElideFlags>\n"
                    "VU_NOINLINE VU1Interpreter::PairStep VU1Interpreter::Aot::step(VU1Interpreter &vu, const AotArgs &a)\n"
                    "{\n"
                    "    if (vu.m_cycle >= a.budgetEnd || vu.m_stopRequested)\n"
                    "        return PairStep::Stop;\n"
-                   "    return vu.stepPair<false, Interlock, BranchViBackup>(P, a.vuData, a.dataSize, *a.gs, a.memory,\n"
-                   "                                                         0x4000u, a.budgetEnd);\n"
+                   "    return vu.stepPair<false, Interlock, BranchViBackup, ElideFlags>(\n"
+                   "        P, a.vuData, a.dataSize, *a.gs, a.memory, 0x4000u, a.budgetEnd);\n"
                    "}\n"
                    "#endif\n\n#endif\n");
     ok &= writeIfChanged(dir / "vu1_aot.h", header);
@@ -497,17 +617,21 @@ int main(int argc, char **argv)
 
     VU1Interpreter decoder(VU1Interpreter::Unit::VU1);
     std::set<std::string> expected = {"vu1_aot.h", "vu1_aot_programs.cpp"};
-    size_t unanalyzed = 0, interlockCut = 0, backupCut = 0;
+    size_t unanalyzed = 0, interlockCut = 0, backupCut = 0, flagsElided = 0, fmacPairs = 0, budgetChecks = 0;
     for (size_t i = 0; i < ordered.size(); ++i)
     {
         const Code &code = ordered[i]->code;
         const ProgramCuts cuts = analyzeProgram(decoder, code);
         unanalyzed += cuts.analyzed ? 0u : 1u;
+        budgetChecks += cuts.budgetChecks.size();
         for (const auto &[offset, cut] : cuts.pairs)
         {
             interlockCut += cut.interlock ? 0u : 1u;
             backupCut += cut.branchViBackup ? 0u : 1u;
+            flagsElided += cut.elideFlags ? 1u : 0u;
         }
+        for (const auto &[offset, words] : code)
+            fmacPairs += decoder.aotPairHazards(static_cast<uint32_t>(words), static_cast<uint32_t>(words >> 32)).fmacFlags ? 1u : 0u;
         const std::string stem = "vu1_aot_program_" + std::to_string(i);
         const std::string pairsName = "vu1_aot_pairs_" + std::to_string(i) + ".h";
         expected.insert(pairsName);
@@ -550,5 +674,6 @@ int main(int argc, char **argv)
     std::printf("programs=%zu pairs=%zu -> %s\n", ordered.size(), totalPairs, outDir.c_str());
     std::printf("unanalyzed_programs=%zu interlock_cut=%zu branch_vi_backup_cut=%zu\n",
                 unanalyzed, interlockCut, backupCut);
+    std::printf("fmac_flag_pairs=%zu flags_elided=%zu budget_checks=%zu\n", fmacPairs, flagsElided, budgetChecks);
     return 0;
 }

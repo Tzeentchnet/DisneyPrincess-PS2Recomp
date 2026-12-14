@@ -97,6 +97,7 @@ void VU1Interpreter::resetScheduler()
 {
     m_flagHead = 0;
     m_flagCount = 0;
+    m_pendingSticky = 0;
     m_fdiv = {};
     m_efu = {};
     // The packet buffer is only read up to copiedBytes; clearing its 64 KiB
@@ -598,7 +599,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
     }
     entry->mac = mac;
     entry->status = status;
-    entry->extraSticky = extraSticky;
+    entry->extraSticky = extraSticky | takePendingSticky();
     entry->writesMac = true;
     entry->writesStatus = true;
 }
@@ -1743,6 +1744,25 @@ VU1Interpreter::AotPairHazards VU1Interpreter::aotPairHazards(uint32_t lower, ui
     hazards.viReads = d.viReads;
     hazards.viSlowWrites = d.viSlowWrites;
     hazards.waitsOnPipeline = d.lowerHas(DecodedInstructionPair::ResourceWaitMask);
+
+    const uint8_t kind = d.upperOp.kind;
+    hazards.fmacFlags = kind != UpperKind::Reserved &&
+                        static_cast<uint8_t>(kind & ~UpperKind::WritesAcc) >= UpperKind::Fmac &&
+                        d.upperOp.lanes != 0u;
+    const uint32_t primary = (lower >> 25) & 0x7Fu;
+    hazards.readsFlags = (upper & 0x80000000u) == 0u && primary >= 0x10u && primary <= 0x1Cu;
+    hazards.reserved = !d.isPlain() &&
+                       (kind == UpperKind::Reserved || d.lowerOp.kind == LowerKind::Reserved);
+    // Waits: a four-cycle write of the last three pairs, FDIV (13 cycles at
+    // most), EFU (54), and XGKICK behind a packet of up to 4096 qwords at two
+    // cycles each.
+    hazards.maxCycles = 1u + 3u;
+    if (d.lowerHas(DecodedInstructionPair::LowerFdiv | DecodedInstructionPair::LowerWaitQ))
+        hazards.maxCycles += 13u;
+    if (d.lowerHas(DecodedInstructionPair::LowerEfu | DecodedInstructionPair::LowerWaitP))
+        hazards.maxCycles += 54u;
+    if (d.lowerHas(DecodedInstructionPair::LowerXgkick))
+        hazards.maxCycles += 2u * (XgkickPipeline::kBufferSize / 16u) + 256u;
     return hazards;
 }
 
